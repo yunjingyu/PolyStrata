@@ -18,6 +18,7 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -133,6 +134,8 @@ struct Options {
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
+    std::string vocab_keep;       ///< a file of the token ids the output may give, apart by white space; the other
+                                  ///< tokens' rows of the output matrix stay off the card and are never picked
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
@@ -786,6 +789,10 @@ protected:
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                   float (*fix)(float));
+    /// The output matrix t (output.weight, or the token table it is tied to), as upload() puts it, of the rows of
+    /// the tokens the output may give: those of --vocab-keep, among the rows the file has (a file may hold only
+    /// some tokens' rows, with their ids in "<arch>.output_token_ids").  Sets head_ids_.
+    Dev upload_head(const TensorInfo* t, int64_t n_in);
     float global_scale(const TensorInfo& t) const;
     const TensorInfo* tensor(int il, const char* name) const;
     const Shards& home(const TensorInfo& t) const;
@@ -814,6 +821,16 @@ protected:
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    /// lin() of the output matrix w for the vocabulary's first n_full tokens: n rows of n_full scores.  Where the
+    /// card has only some tokens' rows (head_ids_), their product is spread over the n_full places, every other
+    /// token's score -inf, so whatever reads the scores never picks one.  Without head_ids_ it is lin() with
+    /// w.n_out = n_full.
+    void head_lin(Dev w, const float* x, float* y, int n, int n_full, const void* xq = nullptr);
+    /// The rows of the output matrix on the card whose tokens are below n.
+    int head_rows_below(int n) const {
+        return head_ids_.empty() ? n
+                                 : (int) (std::lower_bound(head_ids_.begin(), head_ids_.end(), n) - head_ids_.begin());
+    }
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
@@ -1194,6 +1211,13 @@ protected:
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
     Dev out_norm_, output_;
+    /// The token of each row of output_, rising, where output_ has only some tokens' rows (upload_head()); empty
+    /// where it has every token's row in token order.
+    std::vector<int32_t> head_ids_;
+    std::vector<int32_t> vocab_keep_;      ///< --vocab-keep's ids, sorted, as upload_head() read them
+    int32_t* d_head_ids_ = nullptr;        ///< head_ids_ on the card
+    float* head_scratch_ = nullptr;        ///< head_lin()'s products before they are spread
+    size_t head_scratch_floats_ = 0;
     bool draft_ = false;
     bool block_layer_ = false;    ///< what guesses ahead is a block after the model's layers (layers_' last)
     bool block_guess_ = false;    ///< the model guesses a window's tokens itself, in a block (block_mask())

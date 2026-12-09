@@ -426,8 +426,18 @@ void Qwen4::load_block_drafter() {
     } else if (opt_.draft_vocab < 0) {
         head_rows = Engine::draft_rows();
     }
-    // Slice output_.p in-place to the first head_rows tokens (zero extra head VRAM).
-    if (!d->bind_head(output_.p, output_.type, head_rows, {}, err, output_.scale))
+    // Slice output_.p in-place to the first head_rows tokens (zero extra head VRAM).  Where output_ has only some
+    // tokens' rows (head_ids_), the drafter takes those below head_rows and gives back their tokens.
+    std::vector<int32_t> rows_of, tokens_of;
+    if (!head_ids_.empty()) {
+        const int k = head_rows_below((int) head_rows);
+        rows_of.resize((size_t) k);
+        std::iota(rows_of.begin(), rows_of.end(), 0);
+        tokens_of.assign(head_ids_.begin(), head_ids_.begin() + k);
+        head_rows = k;
+    }
+    if (!d->bind_head(output_.p, output_.type, head_rows, rows_of, err, output_.scale,
+                      tokens_of.empty() ? nullptr : &tokens_of))
         throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
 
     opt_.window = std::min(opt_.window, d->block_size());
@@ -2702,7 +2712,7 @@ void Qwen4::draft_step(int32_t token, int i) {
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
     Dev head = output_;
     head.n_out = Engine::draft_rows();
-    lin(head, xn_, logits_, 1, xq_);
+    head_lin(head, xn_, logits_, 1, head.n_out, xq_);
     finish_logits(logits_, 1);
 }
 

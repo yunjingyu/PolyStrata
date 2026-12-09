@@ -3909,7 +3909,8 @@ bool DFlash2Drafter::bind_host_embed(HostEmbedFn fn, std::string& err) {
 }
 
 bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
-                               const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale) {
+                               const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale,
+                               const std::vector<int32_t>* tokens_of_rows) {
     if (!impl_->loaded) {
         err = "dflash2_poly: load() must succeed before bind_head()";
         return false;
@@ -3974,6 +3975,13 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         if (cudaDeviceSynchronize() != cudaSuccess) {
             err = "dflash2_poly: draft head gather failed";
             return false;
+        }
+        if (tokens_of_rows) {   // the picks give back these tokens, not the rows' numbers
+            if (tokens_of_rows->size() != draft_vocab.size()) {
+                err = "dflash2_poly: tokens_of_rows and draft_vocab differ in length";
+                return false;
+            }
+            cudaMemcpy(impl_->dvocab, tokens_of_rows->data(), dv_bytes, cudaMemcpyHostToDevice);
         }
         impl_->vram += dv_bytes + dh_bytes;
         active_head = impl_->dhead;
