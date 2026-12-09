@@ -83,6 +83,9 @@ protected:
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     bool route_card(int il, int n, int32_t* ids, float* w) override;
+    // the doorbell (Engine::bells()): STRATA_QWEN4_BELL=1 routes a few tokens on the card with experts outside VRAM,
+    // the host computing only the ones the card lacks, with no host round trip a layer
+    bool bells() const override;
     bool moe_sum_later(int n) const override {
 #if defined(STRATA_GPU_METAL)
         (void) n;
