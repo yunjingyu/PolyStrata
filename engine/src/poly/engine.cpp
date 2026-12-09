@@ -51,6 +51,7 @@
 #include "strata/platform/cpu_relax.hpp"
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <new>
 #include <numeric>
 #include <stdexcept>
@@ -2774,6 +2775,115 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     return d;
 }
 
+Dev Engine::upload_head(const TensorInfo* t, int64_t n_in) {
+    if (!t) throw std::runtime_error("the GGUF has no tensor output.weight");
+    const int64_t rows = (int64_t) (t->elements() / std::max<uint64_t>(t->shape[0], 1));
+    // the token of each of the file's rows: the row's number, or the entry of the metadata array
+    // "<arch>.output_token_ids" of a file whose output matrix has only some tokens' rows (an array, not a tensor,
+    // so that a file in parts keeps the tensor count its parts agree on)
+    std::vector<int32_t> ids;
+    if (const MetaValue* tv = meta_in(*gg_, "output_token_ids")) {
+        if (tv->type != MetaType::ARRAY || (int64_t) tv->items.size() != rows)
+            throw std::runtime_error("output_token_ids must be an array of one token id for each of " + t->name +
+                                     "'s " + std::to_string(rows) + " rows");
+        ids.resize((size_t) rows);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int64_t v = (int64_t) tv->items[i].u;
+            if (v < 0 || v >= n_vocab_ || (i > 0 && v <= ids[i - 1]))
+                throw std::runtime_error("output_token_ids must be rising token ids below " + std::to_string(n_vocab_));
+            ids[i] = (int32_t) v;
+        }
+    } else if (rows != n_vocab_) {
+        throw std::runtime_error(t->name + " has " + std::to_string(rows) + " rows for a vocabulary of " +
+                                 std::to_string(n_vocab_) + " tokens, and the file has no output_token_ids");
+    }
+    if (!opt_.vocab_keep.empty() && vocab_keep_.empty()) {
+        std::ifstream f(opt_.vocab_keep);
+        if (!f) throw std::runtime_error("--vocab-keep: cannot read " + opt_.vocab_keep);
+        long long v;
+        while (f >> v) {
+            if (v < 0 || v >= n_vocab_)
+                throw std::runtime_error("--vocab-keep: token " + std::to_string(v) + " is outside the vocabulary");
+            vocab_keep_.push_back((int32_t) v);
+        }
+        if (!f.eof()) throw std::runtime_error("--vocab-keep: " + opt_.vocab_keep + " holds something not a token id");
+        std::sort(vocab_keep_.begin(), vocab_keep_.end());
+        vocab_keep_.erase(std::unique(vocab_keep_.begin(), vocab_keep_.end()), vocab_keep_.end());
+        if (vocab_keep_.empty()) throw std::runtime_error("--vocab-keep: " + opt_.vocab_keep + " has no token ids");
+    }
+    std::vector<int64_t> pos;   // the file's rows that go to the card
+    head_ids_.clear();
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t id = ids.empty() ? (int32_t) r : ids[(size_t) r];
+        if (!vocab_keep_.empty() && !std::binary_search(vocab_keep_.begin(), vocab_keep_.end(), id)) continue;
+        pos.push_back(r);
+        head_ids_.push_back(id);
+    }
+    if (pos.empty()) throw std::runtime_error("--vocab-keep leaves the output no token of the file's");
+    if ((int64_t) pos.size() == rows) {   // every row the file has: the matrix as upload() puts any
+        if (ids.empty()) head_ids_.clear();
+        else if (dense_)
+            std::fprintf(stderr, "strata-poly: the output gives %zu of %d tokens (output_token_ids)\n",
+                         head_ids_.size(), n_vocab_);
+        return upload(t, "output.weight", n_in, rows, kAnyMat);
+    }
+#if defined(STRATA_GPU_METAL)
+    throw std::runtime_error("--vocab-keep: the output's spread of scores has no Metal kernel yet");
+#endif
+    if ((int64_t) t->shape[0] != n_in)
+        throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected rows of " + std::to_string(n_in));
+    const int64_t nk = (int64_t) pos.size();
+    const size_t bytes = home(*t).payload(*t), row = bytes / (size_t) rows;
+    const bool as_is = t->type == kTypeF32 || t->type == kTypeBF16 || kernels::native_mmvq_supported((int) t->type);
+    const uint32_t type = as_is ? t->type : kTypeBF16;
+    const size_t out_row = as_is ? row : (size_t) n_in * sizeof(uint16_t), out = out_row * (size_t) nk;
+    if (type == kTypeBF16) bf16_max_ = std::max(bf16_max_, (size_t) n_in * (size_t) nk);
+    Dev d{dense_ ? dense_ + dense_at_ : nullptr, type, (int) n_in, (int) nk};
+    dense_at_ += pad(out) + kTail;
+    d.scale = global_scale(*t);
+    if (!dense_) return d;
+    if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
+    const uint8_t* src = (const uint8_t*) home(*t).data(*t);
+    std::vector<uint8_t> h(out);
+    if (as_is) {
+        for (int64_t i = 0; i < nk; ++i) std::memcpy(h.data() + (size_t) i * row, src + (size_t) pos[(size_t) i] * row, row);
+    } else {
+        if (!type_converts(t->type))
+            throw std::runtime_error(t->name + " is " + shape_of(*t) + ", a type this engine cannot read");
+        std::vector<float> f((size_t) n_in);
+        for (int64_t i = 0; i < nk; ++i) {
+            type_to_floats(t->type, src + (size_t) pos[(size_t) i] * row, f.data(), n_in);
+            uint16_t* o = (uint16_t*) (h.data() + (size_t) i * out_row);
+            for (int64_t j = 0; j < n_in; ++j) o[j] = bf16_of(f[(size_t) j]);
+        }
+    }
+    h2d(d.p, h.data(), out);
+    drop_pages(src, bytes);
+    if (d.type != kTypeF32 && d.type != kTypeBF16) mats_.push_back(d);
+    std::fprintf(stderr, "strata-poly: the output gives %lld of %d tokens (%s%s%s), %.1f of %.1f MiB on the card\n",
+                 (long long) nk, n_vocab_, opt_.vocab_keep.empty() ? "" : "--vocab-keep",
+                 !opt_.vocab_keep.empty() && !ids.empty() ? ", " : "", ids.empty() ? "" : "output_token_ids",
+                 (double) out / 1048576.0, (double) bytes / 1048576.0);
+    return d;
+}
+
+void Engine::head_lin(Dev w, const float* x, float* y, int n, int n_full, const void* xq) {
+    if (head_ids_.empty()) {
+        w.n_out = n_full;
+        lin(w, x, y, n, xq);
+        return;
+    }
+#if defined(STRATA_GPU_METAL)
+    throw std::logic_error("head_lin: no Metal kernel spreads the output's scores");
+#else
+    w.n_out = head_rows_below(n_full);
+    if ((size_t) n * (size_t) std::max(w.n_out, 1) > head_scratch_floats_ || !d_head_ids_)
+        throw std::logic_error("head_lin: more scores than the output's scratch holds");
+    lin(w, x, head_scratch_, n, xq);
+    head_spread(head_scratch_, w.n_out, d_head_ids_, y, n_full, n, st_);
+#endif
+}
+
 int64_t Engine::vram_free_mib() const {
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;
@@ -4187,8 +4297,7 @@ void Engine::load(const Options& o) {
             }
             // a file without an output matrix ties the output to the token table
             const TensorInfo* head = gg_->find("output.weight");
-            output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
-                             kAnyMat);
+            output_ = upload_head(head ? head : gg_->find("token_embd.weight"), n_embd_);
         }
         if (draft_) load_drafter();
         if (pass == 0) {
@@ -4685,6 +4794,12 @@ void Engine::alloc() {
         (size_t) std::max({opt_.window, (opt_.batch_mtp ? 2 : 1) * (opt_.batch + 1), min_logit_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
+    if (!head_ids_.empty()) {   // head_lin(): a product as long as any of the score buffers it spreads into
+        d_head_ids_ = (int32_t*) dmalloc(head_ids_.size() * sizeof(int32_t), "the output's tokens");
+        h2d(d_head_ids_, head_ids_.data(), head_ids_.size() * sizeof(int32_t));
+        head_scratch_floats_ = logit_rows * (size_t) n_vocab_;
+        head_scratch_ = (float*) dmalloc(head_scratch_floats_ * sizeof(float), "scratch");
+    }
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
     d_picks_ = (Likeliest*) dmalloc(logit_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks()
     h_picks_ = (Likeliest*) hmalloc(logit_rows * sizeof(Likeliest), "pinned memory");
@@ -9813,7 +9928,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
         output_rows(0, m, xn_);
-        lin(output_, xn_, lg, m);
+        head_lin(output_, xn_, lg, m, n_vocab_);
         finish_logits(lg, m);
         if (picks) {
             likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
@@ -10258,7 +10373,7 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     rms_norm(x, fp(d_head_), step_h_, n_embd_, n, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, step_h_, wlogits_, n);
+    head_lin(head, step_h_, wlogits_, n, head.n_out);
     finish_logits(wlogits_, n);
     for (int r = 0; r < n; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + r, st_);
 }
@@ -10401,7 +10516,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
-            lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
+            head_lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1, n_vocab_);
             finish_logits(logits_, 1);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
                 likeliest(logits_, n_vocab_, d_picks_, st_);
@@ -10458,7 +10573,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     const int slice_cap = std::max(1, std::min(wlogits_rows_, 32));
     for (int off = 0; off < n; off += slice_cap) {
         const int m = std::min(slice_cap, n - off);
-        lin(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m);
+        head_lin(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m, n_vocab_);
         finish_logits(wlogits_, m);
         ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                            cudaMemcpyDeviceToHost, cs(st_)),
@@ -11107,7 +11222,7 @@ void Engine::window(const int32_t* tokens, int t) {
     }
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
-    lin(output_, h, wlogits_, t);
+    head_lin(output_, h, wlogits_, t, n_vocab_);
     finish_logits(wlogits_, t);
     if (picks) {
         likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
@@ -11259,7 +11374,7 @@ void Engine::draft_step(int32_t token, int i) {
     rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, own, logits_, 1);
+    head_lin(head, own, logits_, 1, head.n_out);
     finish_logits(logits_, 1);
 }
 
@@ -11285,7 +11400,7 @@ void Engine::guess_block(int32_t token) {
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     output_rows(1, n - 1, xn_);
-    lin(head, xn_, wlogits_, n - 1);
+    head_lin(head, xn_, wlogits_, n - 1, head.n_out);
     finish_logits(wlogits_, n - 1);
     for (int r = 0; r < n - 1; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, h_block_ + r, st_);
     ck(cudaStreamSynchronize(cs(st_)), "draft");

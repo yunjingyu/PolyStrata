@@ -5427,6 +5427,27 @@ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* 
     likeliest_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, out);
 }
 
+namespace {
+__global__ void head_unset_kernel(float* y, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __int_as_float(0xff800000);   // -inf
+}
+__global__ void head_spread_kernel(const float* src, int nc, const int32_t* ids, float* y, int n_full) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nc) y[(size_t) blockIdx.y * n_full + ids[i]] = src[(size_t) blockIdx.y * nc + i];
+}
+}  // namespace
+
+void head_spread(const float* src, int nc, const int32_t* ids, float* y, int n_full, int rows, void* stream) {
+    if (rows <= 0 || n_full <= 0) return;
+    const size_t n = (size_t) n_full * rows;
+    head_unset_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(y, n);
+    if (nc <= 0) return;
+    for (int r = 0; r < rows; r += 65535)
+        head_spread_kernel<<<dim3(grid(nc, 256), std::min(65535, rows - r)), 256, 0, cs(stream)>>>(
+            src + (size_t) r * nc, nc, ids, y + (size_t) r * n_full, n_full);
+}
+
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {
     for (int r = 0; r < rows; r += 65535)   // a grid has at most 65535 rows, and 4,096 tokens have 16 heads each
         mul_sigmoid_kernel<<<dim3(grid(n, 256), std::min(65535, rows - r)), 256, 0, cs(stream)>>>(

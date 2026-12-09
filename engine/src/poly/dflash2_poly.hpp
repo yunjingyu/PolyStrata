@@ -104,8 +104,11 @@ public:
     /// Bind target model's device-side `output.weight` (GGUF type: F32, BF16, or any native_mmvq type such as Q6_K).
     /// When `draft_vocab` is empty, reuses `head_w_dev` in place with zero extra weight VRAM.
     /// When `draft_vocab` is non-empty, gathers those rows once on GPU and maps candidate indices back via `draft_vocab`.
+    /// tokens_of_rows: the token each of draft_vocab's rows stands for, where the head's rows are not in token
+    /// order (null: draft_vocab's entries are the tokens).
     bool bind_head(const void* head_w_dev, uint32_t head_type, int64_t head_rows,
-                   const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f);
+                   const std::vector<int32_t>& draft_vocab, std::string& err, float head_scale = 1.0f,
+                   const std::vector<int32_t>* tokens_of_rows = nullptr);
 
     /// Reset KV ring (invalidates all prior context slots via epoch increment).
     void reset();
