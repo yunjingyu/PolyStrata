@@ -5028,6 +5028,9 @@ void Engine::alloc() {
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
             ev_bell_ = ev;
+            const char* bw = std::getenv("STRATA_POLY_BELL_WINDOW");
+            std::fprintf(stderr, "strata-poly: the doorbell: a token%s routed on the card, the host computing the "
+                         "experts outside VRAM it lacks\n", bw && bw[0] == '1' ? " or a window of up to 8" : "");
         }
 #endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
@@ -7451,7 +7454,14 @@ bool Engine::bell_on(int n) const {
     (void) n;
     return false;
 #else
-    return (n == 1 || (ecard_ && n >= 1 && n <= kCpuRows)) && n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
+    // STRATA_POLY_BELL_WINDOW=1: a window of guesses (a drafter's verify) rings it too, its misses computed by the
+    // host's workers for every row as the second card's are
+    static const bool window = [] {
+        const char* v = std::getenv("STRATA_POLY_BELL_WINDOW");
+        return v && v[0] == '1';
+    }();
+    return (n == 1 || ((ecard_ || window) && n >= 1 && n <= kCpuRows)) && n * n_used_ <= kBellJobs && h_bell_ &&
+           !all_cached() &&
            !card_far_ && (!pool_ || ecard_) && !split_ && !block_pass_ && !opt_.dump;
 #endif
 }
@@ -9472,8 +9482,10 @@ void Engine::run(const int32_t* tokens, int n) {
     // no family with the doorbell has.)
     const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !block_pass_ && !opt_.dump && !split_ &&
                             (windowed_ || (n == 1 && eval_wants_logits_));
-    const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_;
-    const bool like_alone = n > 1 && windowed_ && !halves && picks_like_alone();
+    // (a window that rings the doorbell is on the card whole: neither halves nor the host's routing of its rows)
+    const bool window_bell = n > 1 && bell_on(n);
+    const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_ && !window_bell;
+    const bool like_alone = n > 1 && windowed_ && !halves && !window_bell && picks_like_alone();
     bool card_picks = false;   // the layer up() took last is routed on the card for moe()
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];

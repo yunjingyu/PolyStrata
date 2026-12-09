@@ -2543,6 +2543,14 @@ void Qwen4::route(int, const float* logits, int32_t, int* ids, float* w, float* 
     for (int k = 0; k < n_used_; ++k) w[k] /= denom;
 }
 
+bool Qwen4::bells() const {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QWEN4_BELL");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
 bool Qwen4::route_card(int, int n, int32_t* ids, float* w) {
     route_rows(rl_, n_expert_, n_used_, n, 0, 1.f, nullptr, nullptr, true, 0.f, ids, w, st_);
     return true;
