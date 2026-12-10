@@ -2294,6 +2294,9 @@ void usage() {
                  "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
                  "  --vocab-keep FILE      the output gives only the tokens whose ids FILE lists (apart by white\n"
                  "                         space): the other rows of the output matrix stay off the card\n"
+                 "  --vocab-guard FILE     what keeps the output from spelling a dropped letter a byte at a time\n"
+                 "                         (tools/vocab's <x>.guard.txt; default: the one beside --vocab-keep's\n"
+                 "                         <x>.ids.txt, else the file's output_guard; none: no guard)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -2604,6 +2607,7 @@ int main(int argc, char** argv) {
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
         else if (a == "--vocab-keep") o.vocab_keep = val();
+        else if (a == "--vocab-guard") o.vocab_guard = val();
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
