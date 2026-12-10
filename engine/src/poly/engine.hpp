@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -136,6 +137,9 @@ struct Options {
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
     std::string vocab_keep;       ///< a file of the token ids the output may give, apart by white space; the other
                                   ///< tokens' rows of the output matrix stay off the card and are never picked
+    std::string vocab_guard;      ///< the guard of characters written a byte at a time (tools/vocab, "<x>.guard.txt"):
+                                  ///< empty takes the one beside vocab_keep ("<x>.ids.txt"), else the file's
+                                  ///< "<arch>.output_guard"; "none": no guard
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
@@ -826,6 +830,41 @@ protected:
     /// token's score -inf, so whatever reads the scores never picks one.  Without head_ids_ it is lin() with
     /// w.n_out = n_full.
     void head_lin(Dev w, const float* x, float* y, int n, int n_full, const void* xq = nullptr);
+    /// The guard (Options::vocab_guard) as load_guard() read it.  A byte-level vocabulary can spell a letter of a
+    /// script whose tokens are off the output a byte at a time: a lone lead byte is kept wherever some allowed
+    /// character starts with it.  Once a sequence's text ends in an unfinished character (a state), the guard
+    /// forbids the tokens that would finish it as a character no allowed one is.
+    struct VocabGuard {
+        std::unordered_map<int32_t, int> into;     ///< T: a token that leaves the text in a state, whatever was before
+        std::unordered_map<uint64_t, int> moves;   ///< X: (state << 32 | token) of continuation bytes -> the state after
+        std::vector<int32_t> off, ids;             ///< F: state k forbids ids[off[k - 1], off[k])
+        int states = 0;
+        /// The state after token t of a text in state s (0: none).
+        int after(int s, int32_t t) const {
+            if (const auto i = into.find(t); i != into.end()) return i->second;
+            if (s == 0) return 0;
+            const auto m = moves.find((uint64_t) (uint32_t) s << 32 | (uint32_t) t);
+            return m == moves.end() ? 0 : m->second;
+        }
+    };
+    /// Reads the guard (Options::vocab_guard) into guard_; the engine whose card has the output does.
+    void load_guard();
+    /// Sequence seq's state, after the tokens it has been fed.
+    int& guard_state(int seq) {
+        if ((size_t) seq >= guard_at_.size()) guard_at_.resize((size_t) seq + 1, 0);
+        return guard_at_[(size_t) seq];
+    }
+    /// Sequence seq took these tokens.
+    void guard_fed(int seq, const int32_t* tokens, int n) {
+        if (!guard_on_ || n <= 0) return;
+        int& s = guard_state(seq);
+        for (int i = 0; i < n; ++i) s = guard_.after(s, tokens[i]);
+    }
+    /// The states of the next scores' rows, rows [row0, row0 + rows) of the guard's rows, to the card.
+    void guard_rows(const int* states, int rows, int row0 = 0);
+    /// -inf to the scores of the tokens their row's state forbids: rows of n_vocab_ scores at logits, whose states are
+    /// guard rows [row0, row0 + rows).
+    void guard_mask(float* logits, int rows, int row0 = 0);
     /// The rows of the output matrix on the card whose tokens are below n.
     int head_rows_below(int n) const {
         return head_ids_.empty() ? n
@@ -1218,6 +1257,14 @@ protected:
     int32_t* d_head_ids_ = nullptr;        ///< head_ids_ on the card
     float* head_scratch_ = nullptr;        ///< head_lin()'s products before they are spread
     size_t head_scratch_floats_ = 0;
+    VocabGuard guard_;
+    bool guard_on_ = false;                ///< guard_ has states, and this card's output reads them
+    std::string guard_from_;               ///< where load_guard() read it
+    std::vector<int> guard_at_;            ///< each sequence's state after its tokens so far
+    int32_t *d_guard_off_ = nullptr, *d_guard_ids_ = nullptr;   ///< guard_.off and ids on the card
+    int32_t* d_guard_rows_ = nullptr;      ///< the state of each row of the next scores
+    int32_t* h_guard_rows_ = nullptr;      ///< and pinned, to send them
+    size_t guard_rows_n_ = 0;
     bool draft_ = false;
     bool block_layer_ = false;    ///< what guesses ahead is a block after the model's layers (layers_' last)
     bool block_guess_ = false;    ///< the model guesses a window's tokens itself, in a block (block_mask())

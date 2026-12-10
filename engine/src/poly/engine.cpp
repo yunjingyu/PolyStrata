@@ -52,11 +52,13 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <new>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 
 #ifdef __linux__
@@ -2088,6 +2090,7 @@ void Engine::copy_seq(int from, int to) {
         ++images_set_;
         ahead_pos_ = -1;
         on_copy_seq(from, to);
+        if (guard_on_) guard_state(to) = guard_state(from);
         hold(home);
     }
     if (next_) next_->copy_seq(from, to);
@@ -2811,6 +2814,7 @@ Dev Engine::upload_head(const TensorInfo* t, int64_t n_in) {
         vocab_keep_.erase(std::unique(vocab_keep_.begin(), vocab_keep_.end()), vocab_keep_.end());
         if (vocab_keep_.empty()) throw std::runtime_error("--vocab-keep: " + opt_.vocab_keep + " has no token ids");
     }
+    load_guard();
     std::vector<int64_t> pos;   // the file's rows that go to the card
     head_ids_.clear();
     for (int64_t r = 0; r < rows; ++r) {
@@ -2882,6 +2886,96 @@ void Engine::head_lin(Dev w, const float* x, float* y, int n, int n_full, const 
     lin(w, x, head_scratch_, n, xq);
     head_spread(head_scratch_, w.n_out, d_head_ids_, y, n_full, n, st_);
 #endif
+}
+
+void Engine::load_guard() {
+    guard_ = VocabGuard{};
+    guard_on_ = false;
+    guard_from_.clear();
+    if (opt_.vocab_guard == "none") return;
+    std::string text;
+    const auto read_file = [&](const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        guard_from_ = path;
+        return true;
+    };
+    if (!opt_.vocab_guard.empty()) {
+        if (!read_file(opt_.vocab_guard)) throw std::runtime_error("--vocab-guard: cannot read " + opt_.vocab_guard);
+    } else if (const std::string tail = ".ids.txt"; opt_.vocab_keep.size() > tail.size() &&
+               opt_.vocab_keep.compare(opt_.vocab_keep.size() - tail.size(), tail.size(), tail) == 0) {
+        read_file(opt_.vocab_keep.substr(0, opt_.vocab_keep.size() - tail.size()) + ".guard.txt");
+    }
+    if (text.empty())
+        if (const MetaValue* v = meta_in(*gg_, "output_guard"); v && v->type == MetaType::STRING) {
+            text = v->s;
+            guard_from_ = "output_guard";
+        }
+    if (text.empty()) return;
+    const auto bad = [&](const std::string& why) {
+        return std::runtime_error("vocab guard (" + guard_from_ + "): " + why);
+    };
+    std::vector<std::vector<int32_t>> forbid;
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream in(line);
+        std::string kind;
+        if (!(in >> kind) || kind[0] == '#') continue;
+        long long a = 0, b = 0, v = 0;
+        if (!(in >> a) || a < 1 || a > (1 << 20)) throw bad("a line without its state: " + line.substr(0, 60));
+        if (kind == "S") {
+            guard_.states = std::max(guard_.states, (int) a);
+            continue;
+        }
+        if (kind == "X" && (!(in >> b) || b < 1 || b > (1 << 20))) throw bad("an X line without its second state");
+        if (kind != "T" && kind != "X" && kind != "F") throw bad("a line of kind " + kind);
+        while (in >> v) {
+            if (v < 0 || v >= n_vocab_) throw bad("token " + std::to_string(v) + " is outside the vocabulary");
+            if (kind == "T") guard_.into[(int32_t) v] = (int) a;
+            else if (kind == "X") guard_.moves[(uint64_t) a << 32 | (uint32_t) v] = (int) b;
+            else {
+                if (forbid.size() < (size_t) a) forbid.resize((size_t) a);
+                forbid[(size_t) a - 1].push_back((int32_t) v);
+            }
+        }
+        if (!in.eof()) throw bad("something not a token id: " + line.substr(0, 60));
+    }
+    const int top = std::max({guard_.states, (int) forbid.size()});
+    for (const auto& [t, s] : guard_.into)
+        if (s > top) throw bad("a T line names state " + std::to_string(s) + " of " + std::to_string(top));
+    for (const auto& [k, s] : guard_.moves)
+        if (s > top || (int) (k >> 32) > top) throw bad("an X line names a state past " + std::to_string(top));
+    guard_.states = top;
+    forbid.resize((size_t) top);
+    guard_.off.assign(1, 0);
+    for (const auto& f : forbid) {
+        guard_.ids.insert(guard_.ids.end(), f.begin(), f.end());
+        guard_.off.push_back((int32_t) guard_.ids.size());
+    }
+    if (guard_.ids.empty()) return;   // forbids nothing
+#if defined(STRATA_GPU_METAL)
+    throw std::runtime_error("the vocab guard has no Metal kernel yet (--vocab-guard none goes without it)");
+#endif
+    guard_on_ = true;
+    if (dense_)
+        std::fprintf(stderr, "strata-poly: the vocab guard (%s): %d states, %zu tokens they forbid\n",
+                     guard_from_.c_str(), guard_.states, guard_.ids.size());
+}
+
+void Engine::guard_rows(const int* states, int rows, int row0) {
+    if (!guard_on_ || rows <= 0) return;
+    if ((size_t) (row0 + rows) > guard_rows_n_) throw std::logic_error("guard_rows: more rows than the guard's");
+    for (int i = 0; i < rows; ++i) h_guard_rows_[row0 + i] = states[i];
+    ck(cudaMemcpyAsync(d_guard_rows_ + row0, h_guard_rows_ + row0, (size_t) rows * sizeof(int32_t),
+                       cudaMemcpyHostToDevice, cs(st_)),
+       "guard");
+}
+
+void Engine::guard_mask(float* logits, int rows, int row0) {
+    if (!guard_on_ || rows <= 0) return;
+    ::strata::poly::guard_mask(logits, n_vocab_, rows, d_guard_rows_ + row0, d_guard_off_, d_guard_ids_, st_);
 }
 
 int64_t Engine::vram_free_mib() const {
@@ -4800,6 +4894,17 @@ void Engine::alloc() {
         head_scratch_floats_ = logit_rows * (size_t) n_vocab_;
         head_scratch_ = (float*) dmalloc(head_scratch_floats_ * sizeof(float), "scratch");
     }
+    if (guard_on_) {   // guard_rows(): a state for each row of any score buffer
+        d_guard_off_ = (int32_t*) dmalloc(guard_.off.size() * sizeof(int32_t), "the vocab guard");
+        h2d(d_guard_off_, guard_.off.data(), guard_.off.size() * sizeof(int32_t));
+        d_guard_ids_ = (int32_t*) dmalloc(guard_.ids.size() * sizeof(int32_t), "the vocab guard");
+        h2d(d_guard_ids_, guard_.ids.data(), guard_.ids.size() * sizeof(int32_t));
+        guard_rows_n_ = std::max(logit_rows, (size_t) 32);
+        d_guard_rows_ = (int32_t*) dmalloc(guard_rows_n_ * sizeof(int32_t), "the vocab guard");
+        h_guard_rows_ = (int32_t*) hmalloc(guard_rows_n_ * sizeof(int32_t), "pinned memory");
+        std::fill(h_guard_rows_, h_guard_rows_ + guard_rows_n_, 0);
+        h2d(d_guard_rows_, h_guard_rows_, guard_rows_n_ * sizeof(int32_t));
+    }
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
     d_picks_ = (Likeliest*) dmalloc(logit_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks()
     h_picks_ = (Likeliest*) hmalloc(logit_rows * sizeof(Likeliest), "pinned memory");
@@ -5145,6 +5250,7 @@ void Engine::reset() {
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = 0;
     ahead_pos_ = -1;
+    if (guard_on_) guard_state(bound_) = 0;
     on_reset();
     if (next_) next_->reset();
 }
@@ -5268,6 +5374,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     load_extra(src + state_n_ * sizeof(float), pos);
     pos_ = pos;
     ahead_pos_ = -1;
+    if (guard_on_) guard_state(bound_) = 0;   // a saved state ends a turn: no unfinished character
     if (next_) next_->load_state(src + card_state_bytes(), pos);
 }
 
@@ -9848,6 +9955,15 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     }
     const int R = (int) rseq.size();
     if (R > rows_) throw std::logic_error("step: more rows than a call takes");
+    if (guard_on_ && !next_) {   // each row's text: its sequence's, then the row's token (and its guess after it)
+        std::vector<int> gs((size_t) R);
+        for (int r = 0; r < R; ++r) {
+            const bool guess_row = r > 0 && rseq[(size_t) r] == rseq[(size_t) r - 1];
+            gs[(size_t) r] = guard_.after(guess_row ? gs[(size_t) r - 1] : guard_state(rseq[(size_t) r]),
+                                          rtok[(size_t) r]);
+        }
+        guard_rows(gs.data(), R);
+    }
     picks_ = picks;
     graph_room();
 
@@ -9929,6 +10045,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
         output_rows(0, m, xn_);
         head_lin(output_, xn_, lg, m, n_vocab_);
+        guard_mask(lg, m, r0);
         finish_logits(lg, m);
         if (picks) {
             likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
@@ -10267,6 +10384,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         use(seqs[i]);
         pos_ = at[(size_t) i] + 1;
         ahead_pos_ = -1;
+        guard_fed(seqs[i], tokens + i, 1);
     }
     use(home);
     stats_.tokens += n;
@@ -10315,6 +10433,7 @@ void Engine::keep_step(const int* kept) {
         pos_ += k;
         ahead_pos_ = -1;
         stats_.tokens += k;
+        guard_fed(step_seqs_[i], step_tok_.data() + 2 * i, k);
     }
     step_seqs_.clear();
     hold(home);
@@ -10499,6 +10618,11 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     }
     // The model's output: the last token's for the logits, and every token's for the draft block.
     picks_ = picks;
+    if (want_logits && guard_on_) {
+        int s = guard_state(bound_);
+        for (int i = 0; i < n; ++i) s = guard_.after(s, tokens[i]);
+        guard_rows(&s, 1);
+    }
     if (want_logits || draft_) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_;
         const bool raw_h = draft_ && draft_h_from_residual();
@@ -10517,6 +10641,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
             head_lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1, n_vocab_);
+            guard_mask(logits_, 1);
             finish_logits(logits_, 1);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
                 likeliest(logits_, n_vocab_, d_picks_, st_);
@@ -10539,6 +10664,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     // behind the logits: the caller has them while the card does this
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     on_eval_done(pos_, n);
+    guard_fed(bound_, tokens, n);
     pos_ += n;
     stats_.tokens += n;
 }
@@ -10571,9 +10697,18 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     float* const h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, n, h);
     const int slice_cap = std::max(1, std::min(wlogits_rows_, 32));
+    std::vector<int> gs;   // each row's state: the scores are the ones generating would pick from
+    if (guard_on_) {
+        gs.resize((size_t) n);
+        for (int i = 0, s = guard_state(bound_); i < n; ++i) gs[(size_t) i] = s = guard_.after(s, tokens[i]);
+    }
     for (int off = 0; off < n; off += slice_cap) {
         const int m = std::min(slice_cap, n - off);
         head_lin(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m, n_vocab_);
+        if (guard_on_) {
+            guard_rows(gs.data() + off, m);
+            guard_mask(wlogits_, m);
+        }
         finish_logits(wlogits_, m);
         ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                            cudaMemcpyDeviceToHost, cs(st_)),
@@ -10583,6 +10718,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     }
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     on_eval_done(pos_, n);
+    guard_fed(bound_, tokens, n);
     pos_ += n;
     stats_.tokens += n;
 }
@@ -10842,7 +10978,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     } reset_call_guard(*this);
     lock_settle();
     if (n_swap_ > 0) follow(0);
-    if (groups) return read_groups(marks, n_marks, turn, n);
+    if (groups) {
+        if (!read_groups(marks, n_marks, turn, n)) return false;
+        guard_fed(lead, tokens, n);
+        for (int j = 0; j < n_co; ++j) guard_fed(co[j].seq, co[j].tokens, co[j].n);
+        return true;
+    }
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;
@@ -10995,6 +11136,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
     }
     if (n_co == 0 && n > 0) on_read_done(pos0, n);
+    guard_fed(lead, tokens, n);
+    for (int j = 0; j < n_co; ++j) guard_fed(co[j].seq, co[j].tokens, co[j].n);
     pos_ = pos0 + n;
     stats_.tokens += n;
     return true;
@@ -11223,6 +11366,12 @@ void Engine::window(const int32_t* tokens, int t) {
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
     head_lin(output_, h, wlogits_, t, n_vocab_);
+    if (guard_on_) {   // row r's text: the sequence's, then the window's tokens to r
+        int gs[8], s = guard_state(bound_);
+        for (int r = 0; r < t; ++r) gs[r] = s = guard_.after(s, tokens[r]);
+        guard_rows(gs, t);
+        guard_mask(wlogits_, t);
+    }
     finish_logits(wlogits_, t);
     if (picks) {
         likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
@@ -11295,6 +11444,7 @@ void Engine::keep(int n) {
     on_keep(pos_, n);
     on_after_keep(pos_ + n);
     if (next_) next_->keep(n);
+    guard_fed(bound_, win_tok_, n);
     pos_ += n;
     stats_.tokens += n;
     win_ = 0;

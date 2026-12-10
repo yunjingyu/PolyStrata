@@ -554,6 +554,10 @@ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* 
 /// `rows` rows of n_full scores y from rows of nc products src: y[r][ids[i]] = src[r][i], and -inf at every other
 /// place, so that no reader of y picks those tokens (CUDA and HIP).
 void head_spread(const float* src, int nc, const int32_t* ids, float* y, int n_full, int rows, void* stream);
+/// -inf to the scores y[r * n_full + ids[i]] for i in [off[s - 1], off[s]), s = states[r] (none where s is 0), for
+/// each of `rows` rows: the tokens a row's state of the vocab guard forbids.
+void guard_mask(float* y, int n_full, int rows, const int32_t* states, const int32_t* off, const int32_t* ids,
+                void* stream);
 /// acc[r][i] *= sigmoid(g[r][i]) for `rows` groups of n values; group r's gates start r * g_stride floats into g.
 /// With one_gate a group has one gate for all its values.
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream);
