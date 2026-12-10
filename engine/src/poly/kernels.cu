@@ -5448,6 +5448,25 @@ void head_spread(const float* src, int nc, const int32_t* ids, float* y, int n_f
             src + (size_t) r * nc, nc, ids, y + (size_t) r * n_full, n_full);
 }
 
+namespace {
+__global__ void guard_mask_kernel(float* y, int n_full, const int32_t* states, const int32_t* off,
+                                  const int32_t* ids) {
+    const int s = states[blockIdx.y];
+    if (s <= 0) return;
+    const int end = off[s];
+    for (int i = off[s - 1] + blockIdx.x * blockDim.x + threadIdx.x; i < end; i += gridDim.x * blockDim.x)
+        y[(size_t) blockIdx.y * n_full + ids[i]] = __int_as_float(0xff800000);   // -inf
+}
+}  // namespace
+
+void guard_mask(float* y, int n_full, int rows, const int32_t* states, const int32_t* off, const int32_t* ids,
+                void* stream) {
+    // a fixed grid, whatever the states: the launch is the same each time a CUDA graph replays it
+    for (int r = 0; r < rows; r += 65535)
+        guard_mask_kernel<<<dim3(4, std::min(65535, rows - r)), 256, 0, cs(stream)>>>(
+            y + (size_t) r * n_full, n_full, states + r, off, ids);
+}
+
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {
     for (int r = 0; r < rows; r += 65535)   // a grid has at most 65535 rows, and 4,096 tokens have 16 heads each
         mul_sigmoid_kernel<<<dim3(grid(n, 256), std::min(65535, rows - r)), 256, 0, cs(stream)>>>(
