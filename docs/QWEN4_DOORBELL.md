@@ -52,21 +52,30 @@ and the end-of-answer line shows `router wait` near 0.1 ms/token instead of abou
 
 ## Measured
 
-RTX 5060 Ti 16 GB, Ryzen 9 9950X, Windows. Qwen4-35B-A3B QB2 builds, 8 Korean/English/Russian prompts, greedy, up to
-512 tokens, MTP on. Each run's speed is evened out to an MTP acceptance of 0.693: one line per run of milliseconds per
-token against acceptance, with a shared slope.
+Qwen4-35B-A3B `QB2-Mixed-KoEnRu` ([model card](https://huggingface.co/BaireDon/Qwen4-35B-A3B-QB2-GGUF)), Ryzen 9 9950X,
+DDR5-5400, Windows, MTP on, thinking off, up to 1,024 new tokens. One `--serve` engine stays up for the whole run: a
+first pass over the prompts warms the expert cache and is not counted.
 
-| Model | stock | doorbell | gain |
-|---|---|---|---|
-| QB2-NVFP4 | 114.0 | 132.6 | +16% |
-| QB2-Mixed | 114.8 | 135.7 | +18% |
-| QB2-Mixed-KoEnRu | 113.9 | 142.5 | +25% |
+| | RTX 5060 Ti 16 GB | RTX 3090 24 GB |
+|---|---|---|
+| Official sampling (temperature 1.0, top_k 20, top_p 0.95), at MTP acceptance 0.70: stock → doorbell | 140 → 149 tok/s | 152 → 170 tok/s |
+| Greedy, 5 prompts: stock → doorbell | 119.5 → 128.0 tok/s | 152.0 → 173.1 tok/s |
+| Best single answer with the doorbell | 167 tok/s | 196 tok/s |
 
-The router wait went from about 2.1–2.3 to 0.2–0.3 ms per token. Turning it on for single tokens only gave nothing (112.1 vs
-112.4 tokens/s, not evened out), because the verify windows were still routed on the host.
+A lower temperature such as 0.7 usually raises MTP acceptance over the official 1.0, so speeds sit closer to the top of
+these numbers. MTP acceptance moves with the text, and the speed with it (about 1 ms per token for each 0.1 of acceptance), so the
+official-sampling row reads each run's line of speed against acceptance at 0.70. Each official-sampling run is 5
+prompts, 6 counted passes with their own seeds.
+
+The router wait goes from about 2.1–2.5 to 0.1–0.3 ms per token. Turning the doorbell on for single tokens only gave
+nothing (112.1 vs 112.4 tokens/s), because the verify windows were still routed on the host.
+
+On the 5060 Ti about 5% of the expert lookups still go to the CPU, and the card waits for their sum at each layer; that
+is most of what is left. On the 3090 nearly every expert is in VRAM.
 
 Answers are not bit-identical to the stock engine's. The GPU routes with its own `expf`, and the doorbell's buffers take
-a few expert slots of VRAM, so a few experts run on the other side. Greedy answers part at near-ties. In our runs the
-text stayed equally fluent, and the quality was not measured separately.
+a few expert slots of VRAM, so a few experts run on the other side. Greedy answers part at near-ties. Over 30
+greedy prompts the MTP acceptance was 0.658 without and 0.639 with the doorbell, within the spread between prompts
+(on the two prompts whose answers stayed identical: 0.684 and 0.695). Quality was not measured separately.
 
 Not tested: AMD (HIP), long contexts, thinking mode, `--batch`.
