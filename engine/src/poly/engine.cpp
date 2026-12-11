@@ -57,6 +57,9 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#if defined(STRATA_STUDIO_CUDA_BUDGET)
+#include "studio_vram_budget.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -71,11 +74,14 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include "strata/platform/cpu_relax.hpp"
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <new>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <set>
+#include <sstream>
 #include <unordered_map>
 
 #ifdef __linux__
@@ -102,6 +108,31 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 
 namespace strata::poly {
 namespace {
+
+// Studio's whole-card cap is separate from PolyStrata's workspace reserve.
+// Keep the upstream allocation policy, limiting its headroom to real physical
+// and WDDM residency budgets on the selected CUDA devices.
+cudaError_t studio_memory_info(size_t* free_b, size_t* total_b, size_t* deficit = nullptr) {
+    if (deficit) *deficit = 0;
+    auto result = cudaMemGetInfo(free_b, total_b);
+#if defined(STRATA_STUDIO_CUDA_BUDGET)
+    const char* limit = std::getenv("STRATA_POLY_MAIN_VRAM_LIMIT_MIB");
+    if (result == cudaSuccess && limit && *limit) {
+        char* end = nullptr;
+        const auto mib = std::strtoull(limit, &end, 10);
+        if (*end || !mib || mib > SIZE_MAX >> 20)
+            throw std::invalid_argument("invalid STRATA_POLY_MAIN_VRAM_LIMIT_MIB");
+        int device = 0;
+        result = cudaGetDevice(&device);
+        if (result != cudaSuccess) return result;
+        const auto memory = physical_vram(device);
+        const auto cap = device == 0 ? std::min(memory.total, size_t(mib) << 20) : memory.total;
+        *free_b = std::min(*free_b, budget_headroom(cap, memory, 0));
+        if (deficit) *deficit = budget_reclaim(cap, memory, 0);
+    }
+#endif
+    return result;
+}
 
 // pdl_scope() for a whole pass's recording: CUDA's and HIP's (verify_kernels.cu); the Metal build has no PDL launches
 // and does not build that file, so there it is a flag nothing reads
@@ -961,7 +992,7 @@ std::vector<int> layer_starts(const std::string& split, const Shards& file, int 
     for (int d = 0; d < cards; ++d) {   // (STRATA_POLY_CARDS: parts on the devices there are, in turn)
         size_t free_b = 0, total_b = 0;
         ck(cudaSetDevice(device_at(d, devices)), "cudaSetDevice");
-        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        ck(studio_memory_info(&free_b, &total_b), "cudaMemGetInfo");
         room[(size_t) d] = std::max((double) free_b - kBeside - (d == cards - 1 ? head : 0.0), double(1ull << 28));
         all_room += room[(size_t) d];
         if (d < 2) two[d] = SplitCard{std::max((double) free_b - kBeside, 0.0), card_gbs(d)};
@@ -1697,9 +1728,14 @@ VramBudgetConfig Engine::vram_budget_config() const {
     cfg.ignore_dxgi_budget = pool_physical_;
 #ifdef _WIN32
     cfg.wddm_active = true;
-    // DXGI CurrentBudget already accounts for WDDM OS/DWM overhead; scale the WDDM shrink floor to
-    // the runtime shrink floor (capped at 1 GiB) so 8 GB cards do not double-count a 1 GiB reserve.
-    cfg.wddm_floor_bytes = std::min<uint64_t>(cfg.reserve_bytes, kDefaultWddmVramFloorBytes);
+    // On Windows the shrink floor is the whole reserve (plus the recordings' room) and at least 1 GiB, as before
+    // f7768f0a1.  With upstream's half-of-half floor and the 1 GiB WDDM floor scaled down to it, a 3090 holding
+    // every Qwen4 expert ran at 23-172 MiB free: the guard cut 128 MiB at a time and the engine died of an
+    // illegal memory access (2026-12-11, three times: 08:52, 09:15 with Sunshine's encoder starting, 09:27).
+    if (!(pool_on_ && pool_claimed_ && asked_reserve_mib_ >= 0))
+        cfg.reserve_bytes = std::max<uint64_t>(cfg.reserve_bytes, (uint64_t) std::max(reserve_mib_ + rec_room_mib_, 0) << 20);
+    cfg.grow_reserve_bytes = std::max(cfg.grow_reserve_bytes, cfg.reserve_bytes);
+    cfg.wddm_floor_bytes = kDefaultWddmVramFloorBytes;
 #else
     cfg.wddm_active = false;
     cfg.wddm_floor_bytes = kDefaultWddmVramFloorBytes;
@@ -1934,6 +1970,15 @@ void Engine::vmm_settle() {
 
 // VRAM for the first `bytes` of m, in pieces of at most `piece` bytes.  Throws std::runtime_error.
 void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
+    struct Note {   // the crash record
+        const Mapped& m;
+        size_t had;
+        const char* what;
+        ~Note() {
+            if (m.mapped != had)
+                flight_note("map    %-28s base %llx: %zu -> %zu MiB", what, m.base, had >> 20, m.mapped >> 20);
+        }
+    } note{m, m.mapped, what};
     // With the pool a piece is one of its handles and comes from it, never from the card; a map it cannot serve
     // throws as a card that has no more VRAM does
     if (pool_on_) piece = pg_;
@@ -2029,6 +2074,18 @@ static bool& vmm_release_frees() {
 // Gives back the pieces of m that lie past its first `bytes`.  The card must be done with them.
 void Engine::vmm_unmap(Mapped& m, size_t bytes) {
     const size_t had = m.mapped;
+    struct Note {   // the crash record
+        const Mapped& m;
+        size_t had;
+        const char* what;
+        unsigned long long step;
+        bool in_step;
+        ~Note() {
+            if (m.mapped != had)
+                flight_note("unmap  %-28s base %llx: %zu -> %zu MiB (step %llu%s)", what, m.base, had >> 20,
+                            m.mapped >> 20, step, in_step ? ", inside step()" : "");
+        }
+    } note{m, m.mapped, &m == &arena_ ? "the expert cache" : "an attention cache or buffer", step_no_, in_step_};
 #ifdef STRATA_VMM_RELEASE_WITH_ADDRESSES
     size_t free0 = 0;
     if (!pool_on_ && vmm_release_frees() && m.mapped > bytes) {
@@ -2083,7 +2140,7 @@ void Engine::vmm_unmap(Mapped& m, size_t bytes) {
         must(cuMemUnmap(m.base + at, m.pieces[i - 1].second), "unmapping the kept VRAM");
     }
     size_t free_b = 0, total_b = 0;
-    (void) cudaMemGetInfo(&free_b, &total_b);
+    (void) studio_memory_info(&free_b, &total_b);
     const CUdeviceptr was = m.base;
     must(cuMemAddressFree(m.base, m.reserved), "freeing the addresses");
     CUdeviceptr p = 0;
@@ -2109,7 +2166,7 @@ void Engine::vmm_unmap(Mapped& m, size_t bytes) {
     const size_t back = (had - m.mapped) / 8 * 7, want = free_b + back;
     for (int i = 0; i < 100 && free_b < want; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        (void) cudaMemGetInfo(&free_b, &total_b);
+        (void) studio_memory_info(&free_b, &total_b);
     }
 #else
     (void) had;
@@ -2304,7 +2361,7 @@ void Engine::metal_resize_cache(size_t limit) {
 bool Engine::metal_mind_memory() {
     if (!opt_.gpu_experts || n_moe_ == 0 || freeze_experts_) return false;
     size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "balanced Metal budget");
+    ck(studio_memory_info(&free_b, &total_b), "balanced Metal budget");
     const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
     const size_t host_reserve = metal_host_reserve();
     const size_t small_cap = metal_small_ram_cap();
@@ -2371,7 +2428,7 @@ void Engine::metal_cover(int64_t end) {
     metal_sync_memory();
     const auto headroom = [&] {
         size_t free_b = 0, total_b = 0;
-        ck(cudaMemGetInfo(&free_b, &total_b), "growing Metal attention cache");
+        ck(studio_memory_info(&free_b, &total_b), "growing Metal attention cache");
         const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
         return std::min(free_b > reserve ? free_b - reserve : 0, metal_host_headroom());
     };
@@ -2598,6 +2655,17 @@ void Engine::copy_seq(int from, int to) {
         const float* state = state_;
         const std::vector<Image> images = images_;
         hold(to);
+        // A batch slot taken again: the rows its last answer grew to go back, down to what this prompt needs, so the
+        // expert cache can grow into them (mind_vram()).  Without it a slot kept the VRAM of its longest answer: six
+        // slots of 20,000 to 30,000-token answers on a 3090 cut the cache from 16.4 to 5.6 GB, and it never came back.
+        flight_note("copy_seq %d -> %d at pos %lld; the slot had rows for %lld", from, to, (long long) pos,
+                    (long long) kv_rows_);
+        if (opt_.batch > 0 && to > 0) {
+            kv_reach_ = 0;
+            if (const size_t freed = trim_card_kv(pos))
+                std::fprintf(stderr, "strata-poly: slot %d gave back %zu MiB of its attention cache\n", to,
+                             freed >> 20);
+        }
         if (pos > 0) cover(pos);
         for (size_t i = 0; i < bufs_.size(); ++i) {
             const Buf& b = src[i];
@@ -2616,6 +2684,7 @@ void Engine::copy_seq(int from, int to) {
             heal_draft_gap();
             sync_st("copy_seq");
         }
+        if (guard_on_) guard_state(to) = guard_state(from);
         hold(home);
     }
     if (next_) next_->copy_seq(from, to);
@@ -2678,6 +2747,8 @@ void Engine::cover(int64_t end) {
     } catch (const std::exception& e) {
         throw KvFull(e.what());
     }
+    flight_note("cover  seq %d to %lld: rows %lld -> %lld", bound_, (long long) end, (long long) kv_rows_,
+                (long long) rows);
     kv_rows_ = rows;
 }
 
@@ -2728,6 +2799,8 @@ size_t Engine::trim_card_kv(int64_t end) {
         vmm_unmap(k, (size_t) ((rows + k.per - 1) / k.per) * k.bytes);
         freed += had - k.mapped;
     }
+    flight_note("trim   seq %d: rows %lld -> %lld, %zu MiB back", bound_, (long long) kv_rows_, (long long) rows,
+                freed >> 20);
     kv_rows_ = rows;
     return freed;
 }
@@ -2851,6 +2924,48 @@ void Engine::settle_swaps() {
 // The expert cache gives up `bytes` or a little more from its end, and loads nothing again: the experts whose
 // slots lie there and that were used more than cached ones before the cut take those ones' slots, as follow()
 // ranks them, and the others leave the cache.
+// The crash record's state lines (runtime.hpp flight_dump()): what the engine holds when a fatal GPU error ends it.
+void Engine::flight_state(void* file) const {
+    std::FILE* to = (std::FILE*) file;
+    std::fprintf(to, "  step %llu%s; bound seq %d at pos %lld, rows mapped for %lld (reach %lld)%s\n",
+                 (unsigned long long) step_no_, in_step_ ? " (inside step())" : "", bound_, (long long) pos_,
+                 (long long) kv_rows_, (long long) kv_reach_, pos_ > kv_rows_ ? "  <-- pos past its rows" : "");
+    std::fprintf(to, "  expert cache: base %llx, %zu of %zu MiB mapped in %zu pieces, filling from %zu MiB, %d experts\n",
+                 arena_.base, arena_.mapped >> 20, arena_.reserved >> 20, arena_.pieces.size(), exp_at_ >> 20, cached_);
+    size_t live = 0, past = 0;
+    for (const Layer& L : layers_) {
+        if (L.trade < 0) continue;
+        for (const uint8_t* s : L.slot) {
+            if (!s) continue;
+            ++live;
+            if ((size_t) (s - exp_) + L.slot_bytes > arena_.mapped) ++past;
+        }
+    }
+    std::fprintf(to, "  slots: %zu experts have one, %zu of them past the mapped end%s\n", live, past,
+                 past ? "  <-- slots without VRAM" : "");
+    size_t mine = 0, pieces = 0;
+    for (const Kv& k : kv_) mine += k.mapped, pieces += k.pieces.size();
+    std::fprintf(to, "  seq %d (bound): attention caches %zu MiB mapped in %zu pieces\n", bound_, mine >> 20, pieces);
+    for (size_t i = 0; i < seqs_.size(); ++i) {
+        if ((int) i == bound_) continue;
+        const Seq& q = seqs_[i];
+        size_t b = 0;
+        for (const Kv& k : q.kv) b += k.mapped;
+        std::fprintf(to, "  seq %zu: pos %lld, rows mapped for %lld (reach %lld), %zu MiB%s\n", i, (long long) q.pos,
+                     (long long) q.kv_rows, (long long) q.kv_reach, b >> 20,
+                     q.pos > q.kv_rows ? "  <-- pos past its rows" : "");
+    }
+    std::fprintf(to, "  prompt buffers lent to the cache: %d of %d, work memory lent %d; recording %d; RAM pool %d; "
+                     "refills waiting %zu; swaps %d\n",
+                 (int) prompt_lent_, (int) prompt_lends_, (int) work_lent_, (int) recording_, pool_ ? 1 : 0,
+                 refill_.size(), n_swap_);
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+        std::fprintf(to, "  VRAM: %zu MiB free of %zu\n", free_b >> 20, total_b >> 20);
+    else
+        (void) cudaGetLastError();
+}
+
 void Engine::shrink_cache(size_t bytes) {
     // STRATA_FREEZE_EXPERTS: a frozen answer reads a cache that never changes.  shrink_cache() would move
     // experts between slots mid-answer (cover() calls it when the attention caches grow, and mind_vram() when
@@ -2858,6 +2973,9 @@ void Engine::shrink_cache(size_t bytes) {
     // answer's cache is the one its first token saw; the request after it may size it again.
     if (freeze_experts_) return;
     size_t cut = arena_.mapped;
+    flight_note("shrink asked for %zu MiB: the expert cache has %zu MiB, %d experts (step %llu%s, seq %d at %lld%s)",
+                bytes >> 20, arena_.mapped >> 20, cached_, (unsigned long long) step_no_,
+                in_step_ ? ", inside step()" : "", bound_, (long long) pos_, recording_ ? ", recording" : "");
     for (size_t i = arena_.pieces.size(); i > 0 && arena_.mapped - cut < bytes; --i) cut -= arena_.pieces[i - 1].second;
     const size_t ne = (size_t) n_expert_, end = cut > kTail ? cut - kTail : 0;   // kTail stays past the last slot
     settle_swaps();
@@ -2933,6 +3051,8 @@ void Engine::shrink_cache(size_t bytes) {
                 live_end = std::max(live_end, (size_t) (s - exp_) + L.slot_bytes);
     }
     exp_at_ = std::min(live_end, end);
+    flight_note("shrink done: %zu MiB, %d experts; %zu were past the cut; filling from %zu MiB", arena_.mapped >> 20,
+                cached_, past.size(), exp_at_ >> 20);
     staged_il_ = -1;
     ring_il_ = -1;
     drop_ring_next();
@@ -3560,10 +3680,210 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
     return d;
 }
 
+Dev Engine::upload_head(const TensorInfo* t, int64_t n_in) {
+    if (!t) throw std::runtime_error("the GGUF has no tensor output.weight");
+    const int64_t rows = (int64_t) (t->elements() / std::max<uint64_t>(t->shape[0], 1));
+    // the token of each of the file's rows: the row's number, or the entry of the metadata array
+    // "<arch>.output_token_ids" of a file whose output matrix has only some tokens' rows (an array, not a tensor,
+    // so that a file in parts keeps the tensor count its parts agree on)
+    std::vector<int32_t> ids;
+    if (const MetaValue* tv = meta_in(*gg_, "output_token_ids")) {
+        if (tv->type != MetaType::ARRAY || (int64_t) tv->items.size() != rows)
+            throw std::runtime_error("output_token_ids must be an array of one token id for each of " + t->name +
+                                     "'s " + std::to_string(rows) + " rows");
+        ids.resize((size_t) rows);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const int64_t v = (int64_t) tv->items[i].u;
+            if (v < 0 || v >= n_vocab_ || (i > 0 && v <= ids[i - 1]))
+                throw std::runtime_error("output_token_ids must be rising token ids below " + std::to_string(n_vocab_));
+            ids[i] = (int32_t) v;
+        }
+    } else if (rows != n_vocab_) {
+        throw std::runtime_error(t->name + " has " + std::to_string(rows) + " rows for a vocabulary of " +
+                                 std::to_string(n_vocab_) + " tokens, and the file has no output_token_ids");
+    }
+    if (!opt_.vocab_keep.empty() && vocab_keep_.empty()) {
+        std::ifstream f(opt_.vocab_keep);
+        if (!f) throw std::runtime_error("--vocab-keep: cannot read " + opt_.vocab_keep);
+        long long v;
+        while (f >> v) {
+            if (v < 0 || v >= n_vocab_)
+                throw std::runtime_error("--vocab-keep: token " + std::to_string(v) + " is outside the vocabulary");
+            vocab_keep_.push_back((int32_t) v);
+        }
+        if (!f.eof()) throw std::runtime_error("--vocab-keep: " + opt_.vocab_keep + " holds something not a token id");
+        std::sort(vocab_keep_.begin(), vocab_keep_.end());
+        vocab_keep_.erase(std::unique(vocab_keep_.begin(), vocab_keep_.end()), vocab_keep_.end());
+        if (vocab_keep_.empty()) throw std::runtime_error("--vocab-keep: " + opt_.vocab_keep + " has no token ids");
+    }
+    load_guard();
+    std::vector<int64_t> pos;   // the file's rows that go to the card
+    head_ids_.clear();
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t id = ids.empty() ? (int32_t) r : ids[(size_t) r];
+        if (!vocab_keep_.empty() && !std::binary_search(vocab_keep_.begin(), vocab_keep_.end(), id)) continue;
+        pos.push_back(r);
+        head_ids_.push_back(id);
+    }
+    if (pos.empty()) throw std::runtime_error("--vocab-keep leaves the output no token of the file's");
+    if ((int64_t) pos.size() == rows) {   // every row the file has: the matrix as upload() puts any
+        if (ids.empty()) head_ids_.clear();
+        else if (dense_)
+            std::fprintf(stderr, "strata-poly: the output gives %zu of %d tokens (output_token_ids)\n",
+                         head_ids_.size(), n_vocab_);
+        return upload(t, "output.weight", n_in, rows, head_want());
+    }
+#if defined(STRATA_GPU_METAL)
+    throw std::runtime_error("--vocab-keep: the output's spread of scores has no Metal kernel yet");
+#endif
+    if ((int64_t) t->shape[0] != n_in)
+        throw std::runtime_error(t->name + " is " + shape_of(*t) + ", expected rows of " + std::to_string(n_in));
+    const int64_t nk = (int64_t) pos.size();
+    const size_t bytes = home(*t).payload(*t), row = bytes / (size_t) rows;
+    const bool as_is = t->type == kTypeF32 || t->type == kTypeBF16 || kernels::native_mmvq_supported((int) t->type);
+    const uint32_t type = as_is ? t->type : kTypeBF16;
+    const size_t out_row = as_is ? row : (size_t) n_in * sizeof(uint16_t), out = out_row * (size_t) nk;
+    if (type == kTypeBF16) bf16_max_ = std::max(bf16_max_, (size_t) n_in * (size_t) nk);
+    Dev d{dense_ ? dense_ + dense_at_ : nullptr, type, (int) n_in, (int) nk};
+    dense_at_ += pad(out) + kTail;
+    d.scale = global_scale(*t);
+    if (!dense_) return d;
+    if (dense_at_ > dense_bytes_) throw std::logic_error("the dense arena is too small for " + t->name);
+    const uint8_t* src = (const uint8_t*) home(*t).data(*t);
+    std::vector<uint8_t> h(out);
+    if (as_is) {
+        for (int64_t i = 0; i < nk; ++i) std::memcpy(h.data() + (size_t) i * row, src + (size_t) pos[(size_t) i] * row, row);
+    } else {
+        if (!type_converts(t->type))
+            throw std::runtime_error(t->name + " is " + shape_of(*t) + ", a type this engine cannot read");
+        std::vector<float> f((size_t) n_in);
+        for (int64_t i = 0; i < nk; ++i) {
+            type_to_floats(t->type, src + (size_t) pos[(size_t) i] * row, f.data(), n_in);
+            uint16_t* o = (uint16_t*) (h.data() + (size_t) i * out_row);
+            for (int64_t j = 0; j < n_in; ++j) o[j] = bf16_of(f[(size_t) j]);
+        }
+    }
+    h2d(d.p, h.data(), out);
+    drop_pages(src, bytes);
+    if (d.type != kTypeF32 && d.type != kTypeBF16) mats_.push_back(d);
+    std::fprintf(stderr, "strata-poly: the output gives %lld of %d tokens (%s%s%s), %.1f of %.1f MiB on the card\n",
+                 (long long) nk, n_vocab_, opt_.vocab_keep.empty() ? "" : "--vocab-keep",
+                 !opt_.vocab_keep.empty() && !ids.empty() ? ", " : "", ids.empty() ? "" : "output_token_ids",
+                 (double) out / 1048576.0, (double) bytes / 1048576.0);
+    return d;
+}
+
+void Engine::head_lin(Dev w, const float* x, float* y, int n, int n_full, const void* xq) {
+    if (head_ids_.empty()) {
+        w.n_out = n_full;
+        lin(w, x, y, n, xq);
+        return;
+    }
+#if defined(STRATA_GPU_METAL)
+    throw std::logic_error("head_lin: no Metal kernel spreads the output's scores");
+#else
+    w.n_out = head_rows_below(n_full);
+    if ((size_t) n * (size_t) std::max(w.n_out, 1) > head_scratch_floats_ || !d_head_ids_)
+        throw std::logic_error("head_lin: more scores than the output's scratch holds");
+    lin(w, x, head_scratch_, n, xq);
+    head_spread(head_scratch_, w.n_out, d_head_ids_, y, n_full, n, st_);
+#endif
+}
+
+void Engine::load_guard() {
+    guard_ = VocabGuard{};
+    guard_on_ = false;
+    guard_from_.clear();
+    if (opt_.vocab_guard == "none") return;
+    std::string text;
+    const auto read_file = [&](const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        guard_from_ = path;
+        return true;
+    };
+    if (!opt_.vocab_guard.empty()) {
+        if (!read_file(opt_.vocab_guard)) throw std::runtime_error("--vocab-guard: cannot read " + opt_.vocab_guard);
+    } else if (const std::string tail = ".ids.txt"; opt_.vocab_keep.size() > tail.size() &&
+               opt_.vocab_keep.compare(opt_.vocab_keep.size() - tail.size(), tail.size(), tail) == 0) {
+        read_file(opt_.vocab_keep.substr(0, opt_.vocab_keep.size() - tail.size()) + ".guard.txt");
+    }
+    if (text.empty())
+        if (const MetaValue* v = meta_in(*gg_, "output_guard"); v && v->type == MetaType::STRING) {
+            text = v->s;
+            guard_from_ = "output_guard";
+        }
+    if (text.empty()) return;
+    const auto bad = [&](const std::string& why) {
+        return std::runtime_error("vocab guard (" + guard_from_ + "): " + why);
+    };
+    std::vector<std::vector<int32_t>> forbid;
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream in(line);
+        std::string kind;
+        if (!(in >> kind) || kind[0] == '#') continue;
+        long long a = 0, b = 0, v = 0;
+        if (!(in >> a) || a < 1 || a > (1 << 20)) throw bad("a line without its state: " + line.substr(0, 60));
+        if (kind == "S") {
+            guard_.states = std::max(guard_.states, (int) a);
+            continue;
+        }
+        if (kind == "X" && (!(in >> b) || b < 1 || b > (1 << 20))) throw bad("an X line without its second state");
+        if (kind != "T" && kind != "X" && kind != "F") throw bad("a line of kind " + kind);
+        while (in >> v) {
+            if (v < 0 || v >= n_vocab_) throw bad("token " + std::to_string(v) + " is outside the vocabulary");
+            if (kind == "T") guard_.into[(int32_t) v] = (int) a;
+            else if (kind == "X") guard_.moves[(uint64_t) a << 32 | (uint32_t) v] = (int) b;
+            else {
+                if (forbid.size() < (size_t) a) forbid.resize((size_t) a);
+                forbid[(size_t) a - 1].push_back((int32_t) v);
+            }
+        }
+        if (!in.eof()) throw bad("something not a token id: " + line.substr(0, 60));
+    }
+    const int top = std::max({guard_.states, (int) forbid.size()});
+    for (const auto& [t, s] : guard_.into)
+        if (s > top) throw bad("a T line names state " + std::to_string(s) + " of " + std::to_string(top));
+    for (const auto& [k, s] : guard_.moves)
+        if (s > top || (int) (k >> 32) > top) throw bad("an X line names a state past " + std::to_string(top));
+    guard_.states = top;
+    forbid.resize((size_t) top);
+    guard_.off.assign(1, 0);
+    for (const auto& f : forbid) {
+        guard_.ids.insert(guard_.ids.end(), f.begin(), f.end());
+        guard_.off.push_back((int32_t) guard_.ids.size());
+    }
+    if (guard_.ids.empty()) return;   // forbids nothing
+#if defined(STRATA_GPU_METAL)
+    throw std::runtime_error("the vocab guard has no Metal kernel yet (--vocab-guard none goes without it)");
+#endif
+    guard_on_ = true;
+    if (dense_)
+        std::fprintf(stderr, "strata-poly: the vocab guard (%s): %d states, %zu tokens they forbid\n",
+                     guard_from_.c_str(), guard_.states, guard_.ids.size());
+}
+
+void Engine::guard_rows(const int* states, int rows, int row0) {
+    if (!guard_on_ || rows <= 0) return;
+    if ((size_t) (row0 + rows) > guard_rows_n_) throw std::logic_error("guard_rows: more rows than the guard's");
+    for (int i = 0; i < rows; ++i) h_guard_rows_[row0 + i] = states[i];
+    ck(cudaMemcpyAsync(d_guard_rows_ + row0, h_guard_rows_ + row0, (size_t) rows * sizeof(int32_t),
+                       cudaMemcpyHostToDevice, cs(st_)),
+       "guard");
+}
+
+void Engine::guard_mask(float* logits, int rows, int row0) {
+    if (!guard_on_ || rows <= 0) return;
+    ::strata::poly::guard_mask(logits, n_vocab_, rows, d_guard_rows_ + row0, d_guard_off_, d_guard_ids_, st_);
+}
+
 int64_t Engine::vram_free_mib() const {
     OnCard here(device_, split_);
     size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    ck(studio_memory_info(&free_b, &total_b), "cudaMemGetInfo");
     const int64_t mib = (int64_t) (free_b >> 20);
     return next_ ? std::min(mib, next_->vram_free_mib()) : mib;
 }
@@ -3583,7 +3903,7 @@ int64_t Engine::vram_free_mib() const {
 void Engine::fill_expert_cache() {
     if (!opt_.gpu_experts || n_moe_ == 0) return;
     size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    ck(studio_memory_info(&free_b, &total_b), "cudaMemGetInfo");
     // (not what the architecture reads from its file with no page cache, direct_file_bytes(): it takes no RAM)
     const size_t all_files = gg_->bytes() + (dg_ ? dg_->bytes() : 0) + extra_file_bytes();
     const size_t ram = ram_available(), files = all_files - std::min(all_files, direct_file_bytes());
@@ -4162,6 +4482,10 @@ bool Engine::mind_card_vram(bool allow_grow) {
     if (dec.action == VramPressureAction::ShrinkAndFree) {
         const size_t target = (size_t) dec.shrink_target_bytes;
         size_t released = 0;
+        flight_note("guard: dxgi %llu of %llu MiB, cuda free %llu MiB: %zu MiB to free%s",
+                    (unsigned long long) (snap.dxgi_usage_bytes >> 20), (unsigned long long) (snap.dxgi_budget_bytes >> 20),
+                    (unsigned long long) (snap.cuda_free_bytes >> 20), target >> 20,
+                    allow_grow ? "" : " (in the middle of an answer)");
         if (pool_on_ && target > 0 && !vpool_.empty()) {
             size_t rel = 0;
             vpool_release(target, &rel);
@@ -4207,7 +4531,11 @@ bool Engine::mind_card_vram(bool allow_grow) {
             }
             return false;
         }
-        return grow_cache((size_t) dec.grow_budget_bytes) > 0;
+        const int grown = grow_cache((size_t) dec.grow_budget_bytes);
+        if (grown > 0)
+            std::fprintf(stderr, "strata-poly: expert cache grew by %d experts to %zu MiB\n", grown,
+                         arena_.mapped >> 20);
+        return grown > 0;
     }
     return false;
 }
@@ -4323,7 +4651,7 @@ void Engine::take_prompt(int need_rows) {
     const size_t mine = need_prompt && target_prompt > cur_prompt ? target_prompt - cur_prompt : 0;
     const size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
     size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    ck(studio_memory_info(&free_b, &total_b), "cudaMemGetInfo");
 #ifdef _WIN32
     if (!pool_on_ && !pool_physical_ && luid_valid_) {
         uint64_t dxgi_budget = 0, dxgi_usage = 0;
@@ -4405,7 +4733,7 @@ void Engine::widen_stage(bool two_layers) {
     drop_ring_next();
     const size_t want = up_to(wide + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
     size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    ck(studio_memory_info(&free_b, &total_b), "cudaMemGetInfo");
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
@@ -4677,6 +5005,8 @@ int Engine::grow_cache(size_t bytes, bool later) {
     if (!vmm_ || !exp_) return 0;
     // As shrink_cache(): a frozen answer's cache does not change under it.
     if (freeze_experts_) return 0;
+    flight_note("grow asked for %zu MiB%s: the expert cache has %zu MiB, %d experts (step %llu)", bytes >> 20,
+                later ? " (later)" : "", arena_.mapped >> 20, cached_, (unsigned long long) step_no_);
     later = later && n_swap_ > 0;
     settle_swaps();
     sync_st("the expert cache");
@@ -4711,13 +5041,36 @@ int Engine::grow_cache(size_t bytes, bool later) {
         vmm_map(arena_, std::min(arena_.mapped + bytes, arena_.reserved), kArenaPiece, "the expert cache");
     } catch (const std::runtime_error&) {
     }
+    if (arena_.mapped > exp_at_)
+        zero_vram(exp_ + exp_at_, arena_.mapped - exp_at_);   // touch new pages before residency query
+#if defined(STRATA_STUDIO_CUDA_BUDGET)
+    if (!pool_on_) {
+        // cuMemCreate plus asynchronous memset/copies do not establish residency
+        // at the time of the pre-allocation query. Finish the actual page touches,
+        // then repay any new WDDM deficit before those pages enter a prompt.
+        ck(cudaStreamSynchronize(cs(st_)), "expert cache residency");
+        const size_t keep = size_t(opt_.vram_reserve_mib >= 0 || ram_tight_
+            ? reserve_mib_ : std::max(reserve_mib_ / 2, 128)) << 20;
+        while (arena_.mapped) {
+            size_t free_b = 0, total_b = 0, deficit = 0;
+            ck(studio_memory_info(&free_b, &total_b, &deficit), "settled expert budget");
+            const size_t reclaim = deficit + (keep > free_b ? keep - free_b : 0);
+            if (!reclaim) break;
+            const size_t before = arena_.mapped;
+            shrink_cache(reclaim);
+            held_is_budget();
+            if (arena_.mapped >= before) break;
+        }
+    }
+#endif
     if (arena_.mapped < exp_at_ + kTail) return 0;
-    zero_vram(exp_ + exp_at_, arena_.mapped - exp_at_);   // the new slots' tails
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
     std::vector<Cand> taken;
     size_t room = arena_.mapped - kTail - exp_at_;
     for (const Cand& c : cands) {
+        if (layers_[(size_t) c.il].slot[(size_t) c.e] ||
+            (!coming_.empty() && coming_[(size_t) c.il * n_expert_ + c.e])) continue;
         const size_t n = layers_[(size_t) c.il].slot_bytes;
         if (n > room) continue;
         room -= n;
@@ -5880,6 +6233,7 @@ void Engine::load(const Options& o) {
     tok_row_ = gg_->payload(*te) / (size_t) n_vocab_;
     tok_type_ = te->type;
     tok_embd_ = gg_->data(*te);
+    tok_scale_ = global_scale(*te);   // as upload() gives every NVFP4 matrix its "<name>.scale"
 
     // twice: the first pass adds up the arena, the second fills it
     for (int pass = 0; pass < 2; ++pass) {
@@ -5900,8 +6254,7 @@ void Engine::load(const Options& o) {
             }
             // a file without an output matrix ties the output to the token table
             const TensorInfo* head = gg_->find("output.weight");
-            output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
-                             head_want());
+            output_ = upload_head(head ? head : gg_->find("token_embd.weight"), n_embd_);
         }
         if (draft_) load_drafter();
         if (pass == 0) {
@@ -5958,7 +6311,7 @@ void Engine::load(const Options& o) {
     // the split was made.  A larger reserve asked for (--vram-reserve-mib) only leaves the card without experts.
     if (split_ && !exp_) {
         size_t free_b = 0, total_b = 0;
-        ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+        ck(studio_memory_info(&free_b, &total_b), "cudaMemGetInfo");
         const int need = default_reserve_mib(total_b, ram_tight_);
         if (free_b <= (size_t(need) << 20))
             throw std::runtime_error("layers " + std::to_string(lo_) + " to " + std::to_string(hi_ - 1) + " leave " +
@@ -6446,9 +6799,30 @@ void Engine::alloc() {
         (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), min_logit_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
+    if (!head_ids_.empty()) {   // head_lin(): a product as long as any of the score buffers it spreads into
+        d_head_ids_ = (int32_t*) dmalloc(head_ids_.size() * sizeof(int32_t), "the output's tokens");
+        h2d(d_head_ids_, head_ids_.data(), head_ids_.size() * sizeof(int32_t));
+        head_scratch_floats_ = logit_rows * (size_t) n_vocab_;
+        head_scratch_ = (float*) dmalloc(head_scratch_floats_ * sizeof(float), "scratch");
+    }
+    if (guard_on_) {   // guard_rows(): a state for each row of any score buffer
+        d_guard_off_ = (int32_t*) dmalloc(guard_.off.size() * sizeof(int32_t), "the vocab guard");
+        h2d(d_guard_off_, guard_.off.data(), guard_.off.size() * sizeof(int32_t));
+        d_guard_ids_ = (int32_t*) dmalloc(guard_.ids.size() * sizeof(int32_t), "the vocab guard");
+        h2d(d_guard_ids_, guard_.ids.data(), guard_.ids.size() * sizeof(int32_t));
+        guard_rows_n_ = std::max(logit_rows, (size_t) 32);
+        d_guard_rows_ = (int32_t*) dmalloc(guard_rows_n_ * sizeof(int32_t), "the vocab guard");
+        h_guard_rows_ = (int32_t*) hmalloc(guard_rows_n_ * sizeof(int32_t), "pinned memory");
+        std::fill(h_guard_rows_, h_guard_rows_ + guard_rows_n_, 0);
+        h2d(d_guard_rows_, h_guard_rows_, guard_rows_n_ * sizeof(int32_t));
+    }
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
     d_picks_ = (Likeliest*) dmalloc(logit_rows * sizeof(Likeliest), "scratch");   // step_picks(), eval_picks()
     h_picks_ = (Likeliest*) hmalloc(logit_rows * sizeof(Likeliest), "pinned memory");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    d_lists_ = (TopList*) dmalloc(logit_rows * sizeof(TopList), "scratch");   // eval_lists()
+    h_lists_ = (TopList*) hmalloc(logit_rows * sizeof(TopList), "pinned memory");
+#endif
     alloc_caches();
     cover(1);   // a short conversation's rows, before the expert cache is sized
     // --batch: the other sequences, each with a state and caches of its own (bind())
@@ -6696,6 +7070,9 @@ void Engine::alloc() {
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
             ev_bell_ = ev;
+            const char* br = std::getenv("STRATA_POLY_BELL_ROWS");
+            std::fprintf(stderr, "strata-poly: the doorbell: up to %d rows a ring routed on the card, the host computing "
+                         "the experts outside VRAM it lacks\n", br && std::atoi(br) > kCpuRows ? std::min(std::atoi(br), kBellJobs) : kCpuRows);
         }
 #else
         const char* bell_env = std::getenv("STRATA_POLY_BELL");
@@ -6858,6 +7235,7 @@ void Engine::reset() {
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = draft_pos_ = 0;
     ahead_pos_ = -1;
+    if (guard_on_) guard_state(bound_) = 0;
     on_reset();
     if (next_) next_->reset();
 }
@@ -6984,6 +7362,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     load_extra(src + state_n_ * sizeof(float), pos);
     pos_ = draft_pos_ = pos;
     ahead_pos_ = -1;
+    if (guard_on_) guard_state(bound_) = 0;   // a saved state ends a turn: no unfinished character
     if (next_) next_->load_state(src + card_state_bytes(), pos);
 }
 
@@ -7513,6 +7892,8 @@ void Engine::embed(int32_t token, float* dst) const {
     const uint8_t* row = tok_embd_ + (size_t) token * tok_row_;
     if (tok_type_ == kTypeF32) std::memcpy(dst, row, (size_t) n_embd_ * sizeof(float));
     else type_to_floats(tok_type_, row, dst, n_embd_);
+    if (tok_scale_ != 1.0f)
+        for (int i = 0; i < n_embd_; ++i) dst[i] *= tok_scale_;
 }
 
 void Engine::images(const Image* im, int n) {
@@ -9471,6 +9852,8 @@ bool Engine::card_moe(int n) {
             const Layer& L = layers_[(size_t) n_layer_];
             std::copy(L.slot.begin(), L.slot.end(), h_slots_.begin() + (ptrdiff_t) n_layer_ * n_expert_);
         }
+        flight_note("slots  table sent to the card again (step %llu%s)", (unsigned long long) step_no_,
+                    in_step_ ? ", inside step()" : "");
         h2d(d_slots_, h_slots_.data(), h_slots_.size() * sizeof(void*));
         std::vector<void*> z;
         if (d_zslots_) {   // the doorbell's table: a miss reads the expert of zeros (+1 trailing sentinel slot)
@@ -9830,7 +10213,14 @@ bool Engine::bell_on(int n) const {
     const char* v = std::getenv("STRATA_POLY_BELL");
     const bool bell_pool_force = v && std::strcmp(v, "pool") == 0;
     const bool bell_pool_off = v && std::strcmp(v, "nopool") == 0;
-    const bool multi_ok = (ecard_ || bell_multi_ || in_step_) && n >= 1 && n <= kCpuRows;
+    // STRATA_POLY_BELL_ROWS=N: rows of one ring past kCpuRows (a --batch step with --batch-mtp has two a slot:
+    // seven slots are 14 rows), up to what kBellJobs holds (n * n_used_ below); unset: kCpuRows, as before
+    static const int most_rows = [] {
+        const char* r = std::getenv("STRATA_POLY_BELL_ROWS");
+        const int k = r ? std::atoi(r) : 0;
+        return k > kCpuRows ? std::min(k, kBellJobs) : kCpuRows;
+    }();
+    const bool multi_ok = (ecard_ || bell_multi_ || in_step_) && n >= 1 && n <= most_rows;
     const bool optin = bell_multi_ || bell_optin();
     const bool pool_ok = !pool_ || ecard_ || bell_pool_force || (!bell_pool_off && (!pool_uncached_ || optin));
     const bool filter_ok = !optin || (opt_.skip_weight == 0.f && opt_.route_top == 0);
@@ -12640,6 +13030,9 @@ void Engine::run(const int32_t* tokens, int n) {
     full_graph_synced_ = false;
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
+    if (!flight_log().state) flight_log().state = [this](std::FILE* f) { flight_state((void*) f); };
+    flight_last(1, "run: %d tokens at pos %lld of seq %d (after step %llu); the expert cache %zu MiB, %d experts", n,
+                (long long) pos_, bound_, (unsigned long long) step_no_, arena_.mapped >> 20, cached_);
     if (!block_pass_) mind_card_vram(/*allow_grow=*/false);
     if (n >= kStageRows) take_prompt(n);
     if (pos_ + n > opt_.max_context)
@@ -13368,6 +13761,20 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     OnCard here(device_, split_);
+    {   // the crash record's last step
+        if (!flight_log().state) flight_log().state = [this](std::FILE* f) { flight_state((void*) f); };
+        char who[112];
+        int at = 0;
+        who[0] = 0;
+        for (int i = 0; i < n && at < 92; ++i) {
+            const bool ok = seqs[i] >= 0 && seqs[i] < sequences();
+            at += std::snprintf(who + at, sizeof(who) - (size_t) at, "%d@%lld%s ", seqs[i],
+                                (long long) (!ok ? -1 : seqs[i] == bound_ ? pos_ : seqs_[(size_t) seqs[i]].pos),
+                                guesses && guesses[i] >= 0 ? "+guess" : "");
+        }
+        flight_last(0, "step %llu: %d rows, seq@pos %s; the expert cache %zu MiB, %d experts",
+                    (unsigned long long) step_no_, n, who, arena_.mapped >> 20, cached_);
+    }
     // Keep prompt_map_/work_map_ mapped when step() runs inside a BYIELD between() callback during a multi-piece
     // prompt read (avoiding synchronous VMM unmap/remap + ~200 MiB PCIe cache re-upload churn every 512-token piece;
     // main.cpp calls end_read() as soon as the prompt completes).
@@ -13424,6 +13831,15 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     }
     const int R = (int) rseq.size();
     if (R > rows_) throw std::logic_error("step: more rows than a call takes");
+    if (guard_on_ && !next_) {   // each row's text: its sequence's, then the row's token (and its guess after it)
+        std::vector<int> gs((size_t) R);
+        for (int r = 0; r < R; ++r) {
+            const bool guess_row = r > 0 && rseq[(size_t) r] == rseq[(size_t) r - 1];
+            gs[(size_t) r] = guard_.after(guess_row ? gs[(size_t) r - 1] : guard_state(rseq[(size_t) r]),
+                                          rtok[(size_t) r]);
+        }
+        guard_rows(gs.data(), R);
+    }
     picks_ = picks;
     graph_room();
 
@@ -13529,12 +13945,13 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
         output_rows(0, m, xn_);
-        if (picks && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
+        if (picks && head_ids_.empty() && !guard_on_ && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
             ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                cs(st_)),
                "logits");
         } else {
-            lin(output_, xn_, lg, m);
+            head_lin(output_, xn_, lg, m, n_vocab_);
+            guard_mask(lg, m, r0);
             finish_logits(lg, m);
             if (picks) {
                 likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
@@ -14230,9 +14647,22 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         pos_ = at[(size_t) i] + 1;
         if (!draft_) draft_pos_ = pos_;
         ahead_pos_ = -1;
+        guard_fed(seqs[i], tokens + i, 1);
     }
     use(home);
     stats_.tokens += n;
+}
+
+const float* Engine::fetch_logits_of(int i) {
+    if (next_) return next_->fetch_logits_of(i);
+    if (i < 0 || i >= wlogits_rows_) throw std::logic_error("fetch_logits_of: no such row of the window");
+    OnCard here(device_, split_);
+    float* row = h_wlogits_ + (size_t) i * n_vocab_;
+    ck(cudaMemcpyAsync(row, wlogits_ + (size_t) i * n_vocab_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost,
+                       cs(st_)),
+       "logits");
+    sync_st("logits");
+    return row;
 }
 
 int32_t Engine::picked(int i) const {
@@ -14294,6 +14724,7 @@ void Engine::keep_step(const int* kept) {
         draft_pos_ = pos_;
         ahead_pos_ = -1;
         stats_.tokens += k;
+        guard_fed(step_seqs_[i], step_tok_.data() + 2 * i, k);
     }
     step_seqs_.clear();
     hold(home);
@@ -14353,7 +14784,7 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
     rms_norm(x, fp(d_head_), step_h_, n_embd_, n, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, step_h_, wlogits_, n);
+    head_lin(head, step_h_, wlogits_, n, head.n_out);
     finish_logits(wlogits_, n);
     for (int r = 0; r < n; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, out + r, st_);
 }
@@ -14563,10 +14994,11 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 layer_tail(L, il, 1);
             }
             output_rows(0, 1, xn_);
-            if (picks && try_bitplane_picks(xn_, 1, d_picks_)) {
+            if (picks && head_ids_.empty() && !guard_on_ && try_bitplane_picks(xn_, 1, d_picks_)) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
             } else {
-                lin(output_, xn_, logits_, 1);
+                head_lin(output_, xn_, logits_, 1, n_vocab_);
+                guard_mask(logits_, 1);
                 finish_logits(logits_, 1);
                 if (picks) {
                     likeliest(logits_, n_vocab_, d_picks_, st_);
@@ -14625,6 +15057,11 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     }
     // The model's output: the last token's for the logits, and every token's for the draft block.
     picks_ = picks;
+    if (want_logits && guard_on_) {
+        int s = guard_state(bound_);
+        for (int i = 0; i < n; ++i) s = guard_.after(s, tokens[i]);
+        guard_rows(&s, 1);
+    }
     if (want_logits || draft_) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_;
         const bool raw_h = draft_ && draft_h_from_residual();
@@ -14654,12 +15091,13 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             else output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
-            if (picks && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_)) {
+            if (picks && head_ids_.empty() && !guard_on_ && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_)) {
                 if (!uma_picks)
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
                 return;
             }
-            lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1, out_xq);
+            head_lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1, n_vocab_, out_xq);
+            guard_mask(logits_, 1);
             finish_logits(logits_, 1);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
                 likeliest(logits_, n_vocab_, d_picks_, st_);
@@ -14686,6 +15124,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     // behind the logits: the caller has them while the card does this
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     on_eval_done(pos_, n);
+    guard_fed(bound_, tokens, n);
     pos_ += n;
     if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
@@ -14720,9 +15159,18 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     float* const h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, n, h);
     const int slice_cap = std::max(1, std::min(wlogits_rows_, 32));
+    std::vector<int> gs;   // each row's state: the scores are the ones generating would pick from
+    if (guard_on_) {
+        gs.resize((size_t) n);
+        for (int i = 0, s = guard_state(bound_); i < n; ++i) gs[(size_t) i] = s = guard_.after(s, tokens[i]);
+    }
     for (int off = 0; off < n; off += slice_cap) {
         const int m = std::min(slice_cap, n - off);
-        lin(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m);
+        head_lin(output_, h + (size_t) off * (size_t) n_embd_, wlogits_, m, n_vocab_);
+        if (guard_on_) {
+            guard_rows(gs.data() + off, m);
+            guard_mask(wlogits_, m);
+        }
         finish_logits(wlogits_, m);
         ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) m * (size_t) n_vocab_ * sizeof(float),
                            cudaMemcpyDeviceToHost, cs(st_)),
@@ -14732,6 +15180,7 @@ void Engine::eval_all_logits(const int32_t* tokens, int n,
     }
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     on_eval_done(pos_, n);
+    guard_fed(bound_, tokens, n);
     pos_ += n;
     if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
@@ -15000,7 +15449,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     } reset_call_guard(*this);
     lock_settle();
     settle_swaps();
-    if (groups) return read_groups(marks, n_marks, turn, n);
+    if (groups) {
+        if (!read_groups(marks, n_marks, turn, n)) return false;
+        guard_fed(lead, tokens, n);
+        for (int j = 0; j < n_co; ++j) guard_fed(co[j].seq, co[j].tokens, co[j].n);
+        return true;
+    }
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;
@@ -15176,6 +15630,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
     }
     if (n_co == 0 && n > 0) on_read_done(pos0, n);
+    guard_fed(lead, tokens, n);
+    for (int j = 0; j < n_co; ++j) guard_fed(co[j].seq, co[j].tokens, co[j].n);
     pos_ = pos0 + n;
     if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
@@ -15206,7 +15662,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
     float* const r0 = r_;
     const int64_t pos0 = pos_;
     size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    ck(studio_memory_info(&free_b, &total_b), "cudaMemGetInfo");
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     const size_t room = (free_b > quarter ? free_b - quarter : 0) +
@@ -15300,13 +15756,13 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
     sync_st("a read's rows");
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
-    size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-    if (pool_on_) free_b = vpool_bytes();
+    size_t free_b = 0, total_b = 0, deficit = 0;
+    ck(studio_memory_info(&free_b, &total_b, &deficit), "cudaMemGetInfo");
+    if (pool_on_) { free_b = vpool_bytes(); deficit = 0; }
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
-    if (exp_ && free_b < want + quarter) {
+    if (exp_ && (deficit || free_b < want + quarter)) {
         const size_t had = arena_.mapped;
-        shrink_cache(want + quarter - free_b);
+        shrink_cache(deficit + (want + quarter > free_b ? want + quarter - free_b : 0));
         held_is_budget();
         carry_cut_ += had - arena_.mapped;
     }
@@ -15354,6 +15810,8 @@ unsigned Engine::snap_tokens(int t) const {
 void Engine::window(const int32_t* tokens, int t) {
     full_graph_synced_ = false;
     const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
+    const bool lists = !next_ && std::exchange(eval_lists_, false) && d_lists_ && !picks;
+    lists_ = false;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
     fused_draft_ready_ = false;
     if (t < 1 || t > opt_.window) {
@@ -15414,18 +15872,31 @@ void Engine::window(const int32_t* tokens, int t) {
     }
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
-    if (picks && try_bitplane_picks(h, t, d_picks_)) {
+    if (picks && head_ids_.empty() && !guard_on_ && try_bitplane_picks(h, t, d_picks_)) {
         ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
            "logits");
         if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     } else {
-        lin(output_, h, wlogits_, t);
+        head_lin(output_, h, wlogits_, t, n_vocab_);
+        if (guard_on_) {   // row r's text: the sequence's, then the window's tokens to r
+            int gs[8], s = guard_state(bound_);
+            for (int r = 0; r < t; ++r) gs[r] = s = guard_.after(s, tokens[r]);
+            guard_rows(gs, t);
+            guard_mask(wlogits_, t);
+        }
         finish_logits(wlogits_, t);
         if (picks) {
             likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
             if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        } else if (lists) {
+            top_lists(wlogits_, n_vocab_, t, d_lists_, st_);
+            ck(cudaMemcpyAsync(h_lists_, d_lists_, (size_t) t * sizeof(TopList), cudaMemcpyDeviceToHost, cs(st_)),
+               "logits");
+            lists_ = true;
+#endif
         } else {
             ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
@@ -15494,6 +15965,7 @@ void Engine::keep(int n) {
     on_keep(pos_, n);
     on_after_keep(pos_ + n);
     if (next_) next_->keep(n);
+    guard_fed(bound_, win_tok_, n);
     pos_ += n;
     if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
@@ -15606,7 +16078,7 @@ void Engine::draft_step(int32_t token, int i) {
     rms_norm(x, fp(d_head_), own, n_embd_, 1, rms_eps_, st_);
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
-    lin(head, own, logits_, 1);
+    head_lin(head, own, logits_, 1, head.n_out);
     finish_logits(logits_, 1);
 }
 
@@ -15632,7 +16104,7 @@ void Engine::guess_block(int32_t token) {
     Dev head = output_;   // the matrix's first rows are the common tokens'
     head.n_out = draft_rows();
     output_rows(1, n - 1, xn_);
-    lin(head, xn_, wlogits_, n - 1);
+    head_lin(head, xn_, wlogits_, n - 1, head.n_out);
     finish_logits(wlogits_, n - 1);
     for (int r = 0; r < n - 1; ++r) likeliest(wlogits_ + (size_t) r * head.n_out, head.n_out, h_block_ + r, st_);
     sync_st("draft");

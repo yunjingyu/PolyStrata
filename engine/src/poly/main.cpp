@@ -88,6 +88,7 @@ bool is_fatal_gpu_exception(const std::exception& e) noexcept {
     std::fprintf(stderr, "strata serve: fatal GPU error (%s): the engine ends so that the server can start it again\n",
                  clean.c_str());
     std::fflush(stderr);
+    strata::poly::flight_dump(stderr, clean.c_str());
     std::printf("ERR fatal GPU error: %s\n", clean.c_str());
     std::fflush(stdout);
     std::_Exit(3);
@@ -814,8 +815,32 @@ struct Session {
         // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
         // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
         // prompt (RTX 5090, UD-Q3_K_M).
-        const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+        // STRATA_POLY_CARD_PICKS=1 (opt-in): the card picks with such a block too.  A window's logits are its tokens
+        // times the vocabulary: Qwen4's 248,320 by four are 4 MB to the host and four searches there, 0.5 ms of a
+        // 17 ms round on an RTX 5060 Ti (nsys, QB2-NVFP4 with its MTP block and the doorbell).
+        static const bool picks_with_block = [] {
+            const char* v = std::getenv("STRATA_POLY_CARD_PICKS");
+            return v != nullptr && v[0] == '1';
+        }();
+        const bool card_picks = Sampler::greedy(s) && !follow && !reads_logits &&
+                                (!engine.drafts() || engine.guesses_at_once() || picks_with_block);
+        // With the same switch a sampler that keeps the k best takes a window's rows as the card's lists of their
+        // highest scores: what it would pick from the logits, the same draw, and a row's logits where a list does
+        // not settle it (Sampler::pick_listed()).
+        const bool card_lists = picks_with_block && !card_picks && !follow && !reads_logits && engine.can_list() &&
+                                Sampler::listable(s);
+        // What follows row i of the window that has just gone through the model.
+        const auto pick_row = [&](int i) {
+            if (card_picks) return engine.picked(i);
+            if (card_lists && engine.listed()) {
+                const auto& l = engine.list_of(i);   // past its room the list does not hold all it counted
+                const int32_t got = l.count <= (int32_t) std::size(l.id)
+                                        ? (int32_t) sampler.pick_listed(l.id, l.logit, l.count, s, history, rng)
+                                        : -1;
+                return got >= 0 ? got : pick(engine.fetch_logits_of(i));
+            }
+            return pick(engine.logits_of(i));
+        };
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
@@ -901,6 +926,7 @@ struct Session {
                 }
                 w[0] = t;
                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
+                if (card_lists) engine.eval_lists();
                 if (card_picks) {
                     engine.eval_picks();
                     if (engine.can_fuse_draft() && !use.lookup && k == 0 &&
@@ -936,6 +962,7 @@ struct Session {
                             break;
                         }
                         if (card_picks) engine.eval_picks();
+                        if (card_lists) engine.eval_lists();
                     }
                 }
                 if (fell_back_to_eval) continue;
@@ -943,9 +970,8 @@ struct Session {
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
                 bool more = true;
-                t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
-                while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
-                    t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
+                t = pick_row(0);
+                while (right < use.t - 1 && t == w[right + 1] && (more = show(t))) t = pick_row(++right);
                 engine.keep(right + 1);
                 kept.read(w, right + 1);
                 r.guessed += use.t - 1;
@@ -1431,11 +1457,11 @@ int serve(Session& ss) {
     engine.trim();
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
+                "batch_slots=%d batch_mtp=%d slot_cache=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu "
                 "shared_prefix_mib=%lld prefix_at=%d engine=" STRATA_VERSION "\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
-                engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
+                engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(), !slots.empty() && engine.steps_guesses() ? 1 : 0,
                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(),
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0);
     std::printf("READY %d stop\n", engine.max_context());
@@ -2186,6 +2212,11 @@ int serve(Session& ss) {
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;
         const long long misses = now.cpu_experts - before.cpu_experts;
+        std::fprintf(stderr, "strata serve work: cpu_ms=%.3f router_wait_ms=%.3f batch_cached=%lld batch_staged=%lld decode_cpu=%lld decode_gpu=%lld (times overlap)\n",
+                     now.cpu_ms - before.cpu_ms, now.route_wait_ms - before.route_wait_ms,
+                     (long long)(now.batch_cached - before.batch_cached),
+                     (long long)(now.batch_staged - before.batch_staged), misses, hits);
+
         std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n", (long long) r.produced, n,
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
@@ -2517,6 +2548,11 @@ void usage() {
                  "                         also STRATA_QWEN4_DRAFT_VOCAB_FILE; target head untouched)\n"
                  "  --draft-head-q4        opt-in 4-bit (Q4_0) draft LM head copy for qwen4exp DFlash2/MTP\n"
                  "                         (CUDA/HIP; also STRATA_QWEN4_DRAFT_HEAD_Q4=1; target head untouched)\n"
+                 "  --vocab-keep FILE      the output gives only the tokens whose ids FILE lists (apart by white\n"
+                 "                         space): the other rows of the output matrix stay off the card\n"
+                 "  --vocab-guard FILE     what keeps the output from spelling a dropped letter a byte at a time\n"
+                 "                         (tools/vocab's <x>.guard.txt; default: the one beside --vocab-keep's\n"
+                 "                         <x>.ids.txt, else the file's output_guard; none: no guard)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
@@ -2934,6 +2970,8 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
         else if (a == "--draft-vocab-file") o.draft_vocab_file = val();
         else if (a == "--draft-head-q4") o.draft_head_q4 = true;
+        else if (a == "--vocab-keep") o.vocab_keep = val();
+        else if (a == "--vocab-guard") o.vocab_guard = val();
         else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());

@@ -12,7 +12,9 @@ import threading
 
 
 class StructuredOutputError(RuntimeError):
-    pass
+    def __init__(self, message, *, invalid_output=None):
+        super().__init__(message)
+        self.invalid_output = invalid_output
 
 
 class _ObjectOnly:
@@ -273,12 +275,12 @@ def validated_json(text, validator, finish):
             except (ValueError, TypeError):
                 value = None
         if value is None:
-            raise StructuredOutputError(f"model did not return valid JSON: {exc}") from exc
+            raise StructuredOutputError(f"model did not return valid JSON: {exc}", invalid_output=text) from exc
     try:
         error = next(validator.iter_errors(value), None)
     except Exception as exc:
         raise StructuredOutputError(f"could not validate structured output: {exc}") from exc
     if error is not None:
         path = "/" + "/".join(str(part) for part in error.absolute_path)
-        raise StructuredOutputError(f"model output failed the JSON Schema at {path}: {error.message}")
+        raise StructuredOutputError(f"model output failed the JSON Schema at {path}: {error.message}", invalid_output=text)
     return canonical

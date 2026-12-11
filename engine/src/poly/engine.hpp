@@ -22,6 +22,7 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -35,6 +36,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -180,6 +182,11 @@ struct Options {
     std::string draft_vocab_file; ///< opt-in curated draft vocabulary file (raw little-endian int32 token IDs, e.g.
                                   ///< terminal/data/draft_vocab.bin; qwen4exp); empty = off (byte-identical default)
     bool draft_head_q4 = false;   ///< opt-in 4-bit (Q4_0) draft LM head copy (qwen4exp, CUDA/HIP; target head untouched)
+    std::string vocab_keep;       ///< a file of the token ids the output may give, apart by white space; the other
+                                  ///< tokens' rows of the output matrix stay off the card and are never picked
+    std::string vocab_guard;      ///< the guard of characters written a byte at a time (tools/vocab, "<x>.guard.txt"):
+                                  ///< empty takes the one beside vocab_keep ("<x>.ids.txt"), else the file's
+                                  ///< "<arch>.output_guard"; "none": no guard
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
                                   ///< for an architecture that guesses with a model of its own, that model's file
     int tail_skip = 0;            ///< a routed expert outside VRAM that every token of a call ranks this far down or
@@ -498,6 +505,14 @@ public:
     /// a step() takes it back.  picked() is the token either way.
     void step_picks() { step_picks_ = !next_; }
     int32_t picked(int i) const;
+    /// Ask the next window() for each row's highest scores (list_of()) in place of its logits: a sampler that keeps
+    /// the k best needs no more of a row, and a window's logits are megabytes to the host.  fetch_logits_of()
+    /// still gives a row's logits.  One card, CUDA and HIP (can_list()).
+    void eval_lists() { eval_lists_ = can_list(); }
+    bool can_list() const { return !next_ && d_lists_ != nullptr; }
+    bool listed() const { return lists_; }
+    const TopList& list_of(int i) const { return h_lists_[i]; }
+    const float* fetch_logits_of(int i);
     /// The same for the next eval() of one token with its logits, or the next window(): picked(i) is row i's most
     /// likely token, and logits() / logits_of() are not copied to the host (Inkling 2's 201,024 scores are 0.8 MB to
     /// copy and to search a token).  On a layer split the last card picks: it has the logits.
@@ -1011,6 +1026,10 @@ protected:
                float (*fix)(float) = nullptr);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                   float (*fix)(float));
+    /// The output matrix t (output.weight, or the token table it is tied to), as upload() puts it, of the rows of
+    /// the tokens the output may give: those of --vocab-keep, among the rows the file has (a file may hold only
+    /// some tokens' rows, with their ids in "<arch>.output_token_ids").  Sets head_ids_.
+    Dev upload_head(const TensorInfo* t, int64_t n_in);
     float global_scale(const TensorInfo& t) const;
     const TensorInfo* tensor(int il, const char* name) const;
     const Shards& home(const TensorInfo& t) const;
@@ -1045,6 +1064,51 @@ protected:
     bool input(int32_t token, int64_t row, float* dst) const;
     void embed_rows(const int32_t* tokens, int64_t pos, int n, float* rows) const;
     void lin(const Dev& w, const float* x, float* y, int n, const void* xq = nullptr, int rows_per_x = 0);
+    /// lin() of the output matrix w for the vocabulary's first n_full tokens: n rows of n_full scores.  Where the
+    /// card has only some tokens' rows (head_ids_), their product is spread over the n_full places, every other
+    /// token's score -inf, so whatever reads the scores never picks one.  Without head_ids_ it is lin() with
+    /// w.n_out = n_full.
+    void head_lin(Dev w, const float* x, float* y, int n, int n_full, const void* xq = nullptr);
+    /// The guard (Options::vocab_guard) as load_guard() read it.  A byte-level vocabulary can spell a letter of a
+    /// script whose tokens are off the output a byte at a time: a lone lead byte is kept wherever some allowed
+    /// character starts with it.  Once a sequence's text ends in an unfinished character (a state), the guard
+    /// forbids the tokens that would finish it as a character no allowed one is.
+    struct VocabGuard {
+        std::unordered_map<int32_t, int> into;     ///< T: a token that leaves the text in a state, whatever was before
+        std::unordered_map<uint64_t, int> moves;   ///< X: (state << 32 | token) of continuation bytes -> the state after
+        std::vector<int32_t> off, ids;             ///< F: state k forbids ids[off[k - 1], off[k])
+        int states = 0;
+        /// The state after token t of a text in state s (0: none).
+        int after(int s, int32_t t) const {
+            if (const auto i = into.find(t); i != into.end()) return i->second;
+            if (s == 0) return 0;
+            const auto m = moves.find((uint64_t) (uint32_t) s << 32 | (uint32_t) t);
+            return m == moves.end() ? 0 : m->second;
+        }
+    };
+    /// Reads the guard (Options::vocab_guard) into guard_; the engine whose card has the output does.
+    void load_guard();
+    /// Sequence seq's state, after the tokens it has been fed.
+    int& guard_state(int seq) {
+        if ((size_t) seq >= guard_at_.size()) guard_at_.resize((size_t) seq + 1, 0);
+        return guard_at_[(size_t) seq];
+    }
+    /// Sequence seq took these tokens.
+    void guard_fed(int seq, const int32_t* tokens, int n) {
+        if (!guard_on_ || n <= 0) return;
+        int& s = guard_state(seq);
+        for (int i = 0; i < n; ++i) s = guard_.after(s, tokens[i]);
+    }
+    /// The states of the next scores' rows, rows [row0, row0 + rows) of the guard's rows, to the card.
+    void guard_rows(const int* states, int rows, int row0 = 0);
+    /// -inf to the scores of the tokens their row's state forbids: rows of n_vocab_ scores at logits, whose states are
+    /// guard rows [row0, row0 + rows).
+    void guard_mask(float* logits, int rows, int row0 = 0);
+    /// The rows of the output matrix on the card whose tokens are below n.
+    int head_rows_below(int n) const {
+        return head_ids_.empty() ? n
+                                 : (int) (std::lower_bound(head_ids_.begin(), head_ids_.end(), n) - head_ids_.begin());
+    }
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
@@ -1196,6 +1260,7 @@ protected:
     void vmm_reserve(Mapped& m, size_t bytes);
     void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
     void vmm_unmap(Mapped& m, size_t bytes);
+    void flight_state(void* file) const;   ///< the crash record's state lines (runtime.hpp flight_dump()); a std::FILE*
     void vmm_settle();
     void vmm_free(Mapped& m);
     /// The pool (Options::vram_pool): handles of pg_ bytes, claimed once, that the maps take from and the unmaps give to.
@@ -1481,6 +1546,21 @@ protected:
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
     Dev out_norm_, output_;
+    /// The token of each row of output_, rising, where output_ has only some tokens' rows (upload_head()); empty
+    /// where it has every token's row in token order.
+    std::vector<int32_t> head_ids_;
+    std::vector<int32_t> vocab_keep_;      ///< --vocab-keep's ids, sorted, as upload_head() read them
+    int32_t* d_head_ids_ = nullptr;        ///< head_ids_ on the card
+    float* head_scratch_ = nullptr;        ///< head_lin()'s products before they are spread
+    size_t head_scratch_floats_ = 0;
+    VocabGuard guard_;
+    bool guard_on_ = false;                ///< guard_ has states, and this card's output reads them
+    std::string guard_from_;               ///< where load_guard() read it
+    std::vector<int> guard_at_;            ///< each sequence's state after its tokens so far
+    int32_t *d_guard_off_ = nullptr, *d_guard_ids_ = nullptr;   ///< guard_.off and ids on the card
+    int32_t* d_guard_rows_ = nullptr;      ///< the state of each row of the next scores
+    int32_t* h_guard_rows_ = nullptr;      ///< and pinned, to send them
+    size_t guard_rows_n_ = 0;
     bool draft_ = false;
     bool block_layer_ = false;    ///< what guesses ahead is a block after the model's layers (layers_' last)
     bool block_guess_ = false;    ///< the model guesses a window's tokens itself, in a block (block_mask())
@@ -1493,6 +1573,7 @@ protected:
     const uint8_t* tok_embd_ = nullptr;   ///< the token table in the mapped file, tok_row_ bytes a token
     size_t tok_row_ = 0;
     uint32_t tok_type_ = 0;
+    float tok_scale_ = 1.0f;   ///< an NVFP4 table's global scale, "token_embd.scale" (1 otherwise)
 
     uint8_t* dense_ = nullptr;   ///< the dense weights' arena
     size_t dense_bytes_ = 0, dense_at_ = 0;
@@ -1586,6 +1667,8 @@ protected:
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
     Likeliest* h_guesses_ = nullptr;    ///< draft_many()'s guesses, pinned
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned
+    TopList *d_lists_ = nullptr, *h_lists_ = nullptr;     ///< eval_lists()'s, a row of a window each (CUDA and HIP)
+    bool eval_lists_ = false, lists_ = false;             ///< asked for the next window(); what the last one left
     bool step_picks_ = false, picks_ = false;            ///< asked for the next step(); what the last one left
     bool eval_picks_ = false;                            ///< asked for the next eval()
     virtual void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);

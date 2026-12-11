@@ -943,3 +943,8 @@ if(STRATA_BUILD_TESTS)
 else()
   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
 endif()
+
+# Studio host override, after CUDA compiler detection restores its saved locale.
+if(MSVC AND DEFINED STRATA_MSVC_INCLUDE_PREFIX_FILE)
+  include("${STRATA_MSVC_INCLUDE_PREFIX_FILE}")
+endif()

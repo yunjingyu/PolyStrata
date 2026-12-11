@@ -10961,7 +10961,7 @@ def make_handler(svc: Service):
             except QueueWaitExpired as e:
                 self._chat_failed(str(e), "rate_limit_error", "queue_wait_timeout")
             except StructuredOutputError as e:
-                self._chat_failed(str(e), "structured_output_failed", "structured_output_failed")
+                self._chat_failed(str(e), "structured_output_failed", "structured_output_failed", invalid_output=e.invalid_output)
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 self._chat_failed(str(e))   # headers are sent, so no 400 now
             except (GpuBusy, EngineStarting, EngineStuck, ModelBusy) as e:
@@ -10978,12 +10978,14 @@ def make_handler(svc: Service):
             print("[strata] error in a started stream:\n" + traceback.format_exc(), flush=True)
             return "the server failed while answering; the server's log has the details"
 
-        def _chat_failed(self, message, kind="server_error", code=None):
+        def _chat_failed(self, message, kind="server_error", code=None, *, invalid_output=None):
             """A chat stream that cannot finish: the error object, then [DONE] (#5633).  No chunk with a made-up
             finish_reason: "error" is outside OpenAI's list and strict clients reject the chunk; the OpenAI SDKs raise
             on the error object itself, and the web app reads it."""
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
             self._note(error=error)
+            if isinstance(invalid_output, str):
+                error["invalid_output"] = invalid_output
             try:
                 write = self._sse_write if getattr(self, "_sse_chunked", False) else self.wfile.write
                 write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")

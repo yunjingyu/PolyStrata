@@ -341,7 +341,9 @@ struct MetaValue {
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
 
-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
+// whole: keep every entry of a large numeric array (a key whose engine reads all of it, as a pruned output's
+// "<arch>.output_token_ids"); others keep 64 entries of an array over 1,024.
+inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, bool whole = false) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
     MetaValue v;
     v.type = t;
@@ -389,7 +391,8 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         v.elem = (MetaType)c.read<uint32_t>();
         v.count = c.read<uint64_t>();
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
-        const uint64_t keep = (v.elem != MetaType::STRING && v.elem != MetaType::ARRAY && v.count <= 1024) ? v.count : 64;
+        const uint64_t keep =
+            (v.elem != MetaType::STRING && v.elem != MetaType::ARRAY && (whole || v.count <= 1024)) ? v.count : 64;
         v.items.reserve((size_t)std::min<uint64_t>(v.count, keep));
         for (uint64_t i = 0; i < v.count; ++i) {
             MetaValue e = read_value(c, v.elem, depth + 1);
@@ -510,7 +513,11 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
-            meta_.emplace(std::move(key), read_value(c, t));
+            static const std::string whole_key = ".output_token_ids";
+            const bool whole = key.size() > whole_key.size() &&
+                               key.compare(key.size() - whole_key.size(), whole_key.size(), whole_key) == 0;
+            MetaValue v = read_value(c, t, 0, whole);
+            meta_.emplace(std::move(key), std::move(v));
         }
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a

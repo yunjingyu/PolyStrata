@@ -736,7 +736,8 @@ void Qwen4::load_drafter() {
     // Pass 1 only (output_.p is populated after dense_ allocation). Only build an MTP draft head when the embedded
     // or standalone-GGUF MTP block is active (not when --no-draft, --window 1, or DFlash2 is active).
     const bool mtp_active = opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr);
-    if (mtp_active && output_.p && (draft_head_q4_ || !draft_vocab_ids_.empty())) {
+    // (an output of only some tokens' rows, head_ids_, is read through head_lin(): the drafter takes its rows as they are)
+    if (mtp_active && output_.p && head_ids_.empty() && (draft_head_q4_ || !draft_vocab_ids_.empty())) {
         const int64_t n_rows = !draft_vocab_ids_.empty() ? (int64_t) draft_vocab_ids_.size()
                                                          : (int64_t) Engine::draft_rows();
         const size_t orig_row_bytes =
@@ -792,7 +793,9 @@ void Qwen4::load_drafter() {
     // of the tokens are.  It costs 152 MiB of VRAM, which English text, nearly all below 131,072, gets nothing for.
     const char* h2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
     // (not with --no-draft, --window 1 or a DFlash2 drafter: the block does not guess then)
-    if (h2 && h2[0] == '1' && opt_.draft && opt_.window != 1 && opt_.draft_model.empty() && output_.p &&
+    // (a standalone MTP block's file, dg_, guesses as the one in the model's file does)
+    if (h2 && h2[0] == '1' && opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr) && output_.p &&
+        head_ids_.empty() &&
         output_.type == 14u /* Q6_K */ && output_.n_in == 2048) {
         head2_rows_ = opt_.draft_vocab > 0 ? std::min(opt_.draft_vocab, n_vocab_) : n_vocab_;
         head2_ = dmalloc(q4_head2_bytes(head2_rows_), "the draft head's 2-bit copy");
@@ -825,6 +828,8 @@ bool Qwen4::pick_guess(Likeliest* out) {
 void Qwen4::prepare_lm_head() {
 #if !defined(STRATA_GPU_SYCL)
     if (!q4_lm_head_sm120_enabled() || !output_.p || output_.scale != 1.0f) return;
+    // a head of only some tokens' rows (--vocab-keep, output_token_ids) or a vocab guard needs head_lin()'s scores
+    if (!head_ids_.empty() || guard_on_) return;
     if (output_.n_in <= 0 || output_.n_out <= 0 || (output_.n_in & 255) != 0) return;
     const int t = (int) output_.type;
     const size_t est = q4_lm_head_sm120_estimate_bytes(t, output_.n_in, output_.n_out);
@@ -889,10 +894,11 @@ void Qwen4::load_block_drafter() {
     const uint8_t* te = tok_embd_;
     const uint32_t tt = tok_type_;
     const size_t trow = tok_row_;
+    const float tsc = tok_scale_;
     const int ne = n_embd_;
     const int nv = n_vocab_;
     if (!d->bind_host_embed(
-            [te, tt, trow, ne, nv](int32_t tok, float* out) {
+            [te, tt, trow, tsc, ne, nv](int32_t tok, float* out) {
                 if (tok < 0 || tok >= nv) {
                     std::memset(out, 0, (size_t) ne * sizeof(float));
                     return;
@@ -900,6 +906,8 @@ void Qwen4::load_block_drafter() {
                 const uint8_t* src = te + (size_t) tok * trow;
                 if (tt == kTypeF32) std::memcpy(out, src, (size_t) ne * sizeof(float));
                 else type_to_floats(tt, src, out, ne);
+                if (tsc != 1.0f)
+                    for (int i = 0; i < ne; ++i) out[i] *= tsc;
             },
             err))
         throw std::runtime_error("failed to bind DFlash2 embeddings: " + err);
@@ -919,8 +927,31 @@ void Qwen4::load_block_drafter() {
     }
     // Without draft_vocab_ids_ or draft_head_q4_, slices output_.p in-place (zero extra head VRAM).
     // With draft_vocab_ids_ and/or draft_head_q4_, gathers/packs selected rows into a separate draft head while
-    // leaving target output_.p 100% untouched.
-    if (!d->bind_head(output_.p, output_.type, bind_rows, draft_vocab_ids_, err, output_.scale))
+    // leaving target output_.p 100% untouched.  Where output_ has only some tokens' rows (head_ids_: --vocab-keep,
+    // output_token_ids), the drafter takes the rows of the tokens it would have taken and gives back their tokens.
+    std::vector<int32_t> rows_of = draft_vocab_ids_, tokens_of;
+    if (!head_ids_.empty()) {
+        rows_of.clear();
+        if (!draft_vocab_ids_.empty()) {
+            std::vector<int32_t> want = draft_vocab_ids_;
+            std::sort(want.begin(), want.end());
+            for (size_t r = 0; r < head_ids_.size(); ++r)
+                if (std::binary_search(want.begin(), want.end(), head_ids_[r])) {
+                    rows_of.push_back((int32_t) r);
+                    tokens_of.push_back(head_ids_[r]);
+                }
+            if (rows_of.empty()) throw std::runtime_error("--draft-vocab-file keeps none of the output's tokens");
+            bind_rows = (int64_t) head_ids_.size();
+        } else {
+            const int k = head_rows_below((int) bind_rows);
+            rows_of.resize((size_t) k);
+            std::iota(rows_of.begin(), rows_of.end(), 0);
+            tokens_of.assign(head_ids_.begin(), head_ids_.begin() + k);
+            bind_rows = k;
+        }
+    }
+    if (!d->bind_head(output_.p, output_.type, bind_rows, rows_of, err, output_.scale,
+                      tokens_of.empty() ? nullptr : &tokens_of))
         throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
 
     opt_.window = std::min(opt_.window, d->block_size());
@@ -4597,7 +4628,7 @@ void Qwen4::draft_step(int32_t token, int i) {
 #endif
     Dev head = output_;
     head.n_out = Engine::draft_rows();
-    lin(head, xn_, logits_, 1, xq_);
+    head_lin(head, xn_, logits_, 1, head.n_out, xq_);
     finish_logits(logits_, 1);
 }
 
@@ -4726,7 +4757,7 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
 #endif
         Dev head = output_;
         head.n_out = Engine::draft_rows();
-        lin(head, xn_, wlogits_, m, xq_);
+        head_lin(head, xn_, wlogits_, m, head.n_out, xq_);
         finish_logits(wlogits_, m);
         for (int r = 0; r < m; ++r)
             likeliest(wlogits_ + (size_t) r * (size_t) head.n_out, head.n_out, out + at + r, st_);

@@ -10,10 +10,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -158,6 +161,66 @@ inline bool is_fatal_gpu_error_message(const char* text) noexcept {
         if (!*b) return false;
     }
     return is_fatal_gpu_error_text(text);
+}
+
+// The crash record: the engine's last memory events (maps, unmaps, cache cuts and growths, slot copies) and the last
+// step, kept in memory and written to stderr when a fatal GPU error ends the engine.  A sticky CUDA fault is reported
+// by whichever call syncs next ("router", "embed"), which says nothing about what went wrong before it: the record
+// does.  flight_note() costs one snprintf; flight_last() overwrites one line (a step's, a call's).
+struct FlightLog {
+    static constexpr int kLines = 384, kWidth = 232, kLast = 4;
+    char ring[kLines][kWidth] = {};
+    char last[kLast][kWidth] = {};
+    unsigned long long n = 0;
+    std::mutex m;
+    std::function<void(std::FILE*)> state;   ///< the engine's own state, printed after the ring
+    Clock::time_point t0 = Clock::now();
+};
+inline FlightLog& flight_log() {
+    static FlightLog f;
+    return f;
+}
+inline void flight_note(const char* fmt, ...) {
+    FlightLog& f = flight_log();
+    std::lock_guard<std::mutex> l(f.m);
+    char* line = f.ring[f.n++ % FlightLog::kLines];
+    const int at = std::snprintf(line, FlightLog::kWidth, "%10.3f s  ",
+                                 std::chrono::duration<double>(Clock::now() - f.t0).count());
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(line + at, (size_t) (FlightLog::kWidth - at), fmt, ap);
+    va_end(ap);
+}
+inline void flight_last(int slot, const char* fmt, ...) {
+    FlightLog& f = flight_log();
+    char* line = f.last[slot % FlightLog::kLast];
+    const int at = std::snprintf(line, FlightLog::kWidth, "%10.3f s  ",
+                                 std::chrono::duration<double>(Clock::now() - f.t0).count());
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(line + at, (size_t) (FlightLog::kWidth - at), fmt, ap);
+    va_end(ap);
+}
+inline void flight_dump(std::FILE* to, const char* what) {
+    FlightLog& f = flight_log();
+    std::fprintf(to, "strata-poly crash record: %s at %.3f s; the last %d of %llu memory events, oldest first\n",
+                 what ? what : "", std::chrono::duration<double>(Clock::now() - f.t0).count(),
+                 (int) std::min<unsigned long long>(f.n, FlightLog::kLines), f.n);
+    const unsigned long long from = f.n > FlightLog::kLines ? f.n - FlightLog::kLines : 0;
+    for (unsigned long long i = from; i < f.n; ++i) std::fprintf(to, "  %s\n", f.ring[i % FlightLog::kLines]);
+    std::fprintf(to, "strata-poly crash record: the last step and call\n");
+    for (const auto& line : f.last)
+        if (line[0]) std::fprintf(to, "  %s\n", line);
+    if (f.state) {
+        std::fprintf(to, "strata-poly crash record: the engine's state\n");
+        try {
+            f.state(to);
+        } catch (...) {
+            std::fprintf(to, "  (the state could not be read)\n");
+        }
+    }
+    std::fprintf(to, "strata-poly crash record: end\n");
+    std::fflush(to);
 }
 
 // A failed call also leaves its error for cudaGetLastError(), where the check after the next kernel launch would
