@@ -4451,6 +4451,8 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
 #endif
     if (direct_cur) {
         for (int t = 0; t < n; ++t) input(tokens[t], row + t, direct_cur + (size_t) t * e);
+    } else if (recording_) {   // draft_step()'s recording: the rows are in h_r_ before every launch of it
+        copy2(h_r_, cur_, n * n_embd_, nullptr, nullptr, 0, st_);
     } else {
         if (!ev_hr_) {
             cudaEvent_t ev = nullptr;
@@ -4554,6 +4556,60 @@ void Qwen4::draft_step(int32_t token, int i) {
     Block& B = blocks_[(size_t) n_layer_];
     float* own = hn_ + hc_dim_;
     ple_read_ahead(token, pos_ + i);   // the next window's rows of this token, read while the guesses are drafted
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    // STRATA_QWEN4_DRAFT_GRAPH=1: a guess's launches are three recordings around its routed experts, as a layer's
+    // are in run() where the host routes it (Layer::heads, shared, tail): some forty launches of a few microseconds
+    // each, which this thread handed the card slower than the card ran them.  The head by the room its attention is
+    // sized for and by which rows it reads (the model's at the first guess, the block's own after); the tail takes
+    // the 2-bit head's pick with it (draft_picked_).  The token's row is in h_r_ and its position in h_at_ before
+    // each launch.
+    static const bool draft_graph = [] {
+        const char* v = std::getenv("STRATA_QWEN4_DRAFT_GRAPH");
+        return v && v[0] == '1';
+    }();
+    if (draft_graph && opt_.graphs && L.fixed && can_record(1) && !opt_.dump && !prompt_scratch_ && !rows_of_ &&
+        !basinkv_on() && kv_ring() <= 0 && !loop_on() && !image_at(pos_ + i)) {
+        if (!ev_hr_) {
+            cudaEvent_t ev = nullptr;
+            ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
+            ev_hr_ = ev;
+        } else {
+            ck(cudaEventSynchronize((cudaEvent_t) ev_hr_), "embed");
+        }
+        input(token, pos_ + i, h_r_);
+        h_at_[0] = pos_ + i;
+        h_at_[1] = turn(pos_ + i);
+        const float* h = i == 0 ? hn_ : own;
+        {
+            struct Ahead {
+                int& rows;
+                ~Ahead() { rows = 0; }
+            } ahead{room_ahead_};
+            room_ahead_ = i;
+            replay_or_run(L.heads, (size_t) room_key(1) * 2 + (i == 0 ? 0 : 1), [&] {
+                copy2(h_at_, at_, 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
+                draft_input_q4(&token, pos_ + i, h, 1, /*synced_metal=*/true);
+                block_attend(pos_ + i, 1);
+                gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
+                moe_router(L, 1);
+            });
+        }
+        ck(cudaEventRecord((cudaEvent_t) ev_hr_, cs(st_)), "embed");
+        ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+        if (shared_recorded()) replay_or_run(L.shared, 0, [&] { moe_shared(L, n_layer_, 1); });
+        else moe_shared(L, n_layer_, 1);
+        tok_ = nullptr;
+        if (moe(L, n_layer_, 1)) moe_add(1);
+        replay_or_run(L.tail, head2_ ? 1 : 0, [&] {
+            q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+            copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
+            gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
+            if (head2_) pick_guess(h_guess_);
+        });
+        draft_picked_ = head2_ != nullptr;
+        if (head2_) return;
+    } else {
+#endif
     draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
     block_attend(pos_ + i, 1);
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
@@ -4610,6 +4666,9 @@ void Qwen4::draft_step(int32_t token, int i) {
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight
     gr_read(d_hc_head_, r_, xn_, xq_, nullptr, 1);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    }
+#endif
     if (head2_) return;   // pick_guess() scores the rows from xn_
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (mtp_head_q4_) {
