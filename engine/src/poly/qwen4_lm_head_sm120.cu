@@ -21,7 +21,11 @@ Q4BitplaneHead* q4_lm_head_sm120_create(int, const void*, int, int) { return nul
 void q4_lm_head_sm120_destroy(Q4BitplaneHead*) {}
 size_t q4_lm_head_sm120_bytes(const Q4BitplaneHead*) { return 0; }
 bool q4_lm_head_sm120_argmax(Q4BitplaneHead*, const void*, int, int32_t*, void*) { return false; }
-bool q4_lm_head_sm120_pick_likeliest(Q4BitplaneHead*, const void*, int, Likeliest*, void*) { return false; }
+void q4_lm_head_sm120_set_forbid(Q4BitplaneHead*, const uint32_t*, int) {}
+bool q4_lm_head_sm120_pick_likeliest(Q4BitplaneHead*, const void*, int, Likeliest*, void*, const int32_t*,
+                                     const int32_t*) {
+    return false;
+}
 }  // namespace strata::poly
 
 #else
@@ -47,6 +51,8 @@ struct Q4BitplaneHead {
     static constexpr int kMaxT = 16;
     static constexpr int kRhoGroups = 8;
     const void* raw_w = nullptr;
+    const uint32_t* forbid = nullptr;  // a vocab guard: uint32_t[states * forbid_words], a bit a row (the caller's)
+    int forbid_words = 0;              // (n_out + 31) / 32
     uint2* hi_tiled = nullptr;      // ALL types: uint2[n_tiles * nb32 * 32] (4-bit nibbles, m16n8k32, ~254 MiB @ 248K x 2048)
     uint16_t* d_tiled = nullptr;    // ALL types: uint16_t[n_tiles * nb32 * 16] (~31.8 MiB @ 248K x 2048)
     uint16_t* m_tiled = nullptr;    // Q4_K/Q5_K only: uint16_t[n_tiles * nb32 * 16] combined offset
@@ -504,7 +510,8 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
     const uint16_t* __restrict__ rho_sb, const Q81Block* __restrict__ xq, const float* __restrict__ x_norm_sb,
     const float* __restrict__ x_sum, int n_in, int n_out, int T,
     int32_t* __restrict__ d_max_lo, float* __restrict__ d_tile_hi,
-    unsigned long long* __restrict__ d_seed_best) {
+    unsigned long long* __restrict__ d_seed_best,
+    const int32_t* __restrict__ states, const uint32_t* __restrict__ forbid, int forbid_words) {
 #if STRATA_Q4_BP_SM80
     constexpr bool IS_Q6K = (MODE == 1);
     constexpr bool HAS_OFF = (MODE == 2);
@@ -671,16 +678,26 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
                 rad0 += 1e-3f * fabsf(ap0) + 1e-4f;
                 rad1 += 1e-3f * fabsf(ap1) + 1e-4f;
             }
-            const float lo0 = (active && v0) ? (ap0 - rad0) : -1e30f;
-            const float hi0 = (active && v0) ? (ap0 + rad0) : -1e38f;
-            const float lo1 = (active && v1) ? (ap1 - rad1) : -1e30f;
-            const float hi1 = (active && v1) ? (ap1 + rad1) : -1e38f;
+            // a row its token's guard state forbids is no row: it is in no bound, and it is no seed
+            bool u0 = active && v0, u1 = active && v1;
+            if (active && forbid != nullptr) {
+                const int gs = states[tc];
+                if (gs > 0) {
+                    const uint32_t* fb = forbid + (size_t) (gs - 1) * (size_t) forbid_words;
+                    if (u0 && ((__ldg(fb + (r0 >> 5)) >> (r0 & 31)) & 1u)) u0 = false;
+                    if (u1 && ((__ldg(fb + (r1 >> 5)) >> (r1 & 31)) & 1u)) u1 = false;
+                }
+            }
+            const float lo0 = u0 ? (ap0 - rad0) : -1e30f;
+            const float hi0 = u0 ? (ap0 + rad0) : -1e38f;
+            const float lo1 = u1 ? (ap1 - rad1) : -1e30f;
+            const float hi1 = u1 ? (ap1 + rad1) : -1e38f;
 
             float tile_lo = fmaxf(lo0, lo1);
             float tile_hi = fmaxf(hi0, hi1);
 
-            const float my_ap0 = (active && v0) ? ap0 : -1e38f;
-            const float my_ap1 = (active && v1) ? ap1 : -1e38f;
+            const float my_ap0 = u0 ? ap0 : -1e38f;
+            const float my_ap1 = u1 ? ap1 : -1e38f;
             float best_ap = (my_ap1 > my_ap0) ? my_ap1 : my_ap0;
             int32_t best_r = (my_ap1 > my_ap0) ? r1 : r0;
 #pragma unroll
@@ -709,6 +726,7 @@ __global__ void __launch_bounds__(128) vhead_stage1_tc_kernel(
 #else
     (void) hi_tiled; (void) d_tiled; (void) m_tiled; (void) rho_sb; (void) xq; (void) x_norm_sb; (void) x_sum;
     (void) n_in; (void) n_out; (void) T; (void) d_max_lo; (void) d_tile_hi; (void) d_seed_best;
+    (void) states; (void) forbid; (void) forbid_words;
 #endif
 }
 
@@ -860,7 +878,8 @@ template <int TYPE>
 __global__ void __launch_bounds__(128) vhead_stage2_tiles_kernel(
     const uint8_t* __restrict__ raw_w, const Q81Block* __restrict__ xq, int n_in, int n_out, int n_tiles,
     const int32_t* __restrict__ d_max_lo, const float* __restrict__ d_tile_hi,
-    unsigned long long* __restrict__ d_best) {
+    unsigned long long* __restrict__ d_best,
+    const int32_t* __restrict__ states, const uint32_t* __restrict__ forbid, int forbid_words) {
     const int t = (int) blockIdx.y;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -871,6 +890,11 @@ __global__ void __launch_bounds__(128) vhead_stage2_tiles_kernel(
     const float* th = d_tile_hi + (size_t) t * (size_t) n_tiles;
     const int nb32 = n_in >> 5;
     const Q81Block* xt = xq + (size_t) t * (size_t) nb32;
+    const uint32_t* fb = nullptr;   // the rows this token's guard state forbids
+    if (forbid != nullptr) {
+        const int gs = states[t];
+        if (gs > 0) fb = forbid + (size_t) (gs - 1) * (size_t) forbid_words;
+    }
 
     unsigned long long best = 0ull;
 
@@ -879,6 +903,7 @@ __global__ void __launch_bounds__(128) vhead_stage2_tiles_kernel(
         const int r0 = tile << 4;
         const int r_end = min(r0 + 16, n_out);
         for (int row = r0; row < r_end; ++row) {
+            if (fb != nullptr && ((fb[row >> 5] >> (row & 31)) & 1u)) continue;   // (the whole warp, as one)
             const float val = exact_dot_dispatch<TYPE>(raw_w, row, xt, n_in, lane);
             if (lane == 0 && isfinite(val)) {
                 const unsigned long long cand = pack_val_row(val, row);
@@ -900,18 +925,28 @@ __global__ void vhead_extract_tokens_kernel(const unsigned long long* __restrict
     }
 }
 
+// the row to its token where the matrix has only some tokens' rows (row_tokens rises: the lower row of a tie is the
+// lower token)
+__device__ __forceinline__ int32_t vhead_row_token(const int32_t* __restrict__ row_tokens, unsigned long long packed) {
+    if (packed == 0ull) return row_tokens ? row_tokens[0] : 0;
+    const int32_t row = (int32_t) (0xFFFFFFFFu - (uint32_t) (packed & 0xFFFFFFFFull));
+    return row_tokens ? row_tokens[row] : row;
+}
+
 __global__ void vhead_extract_likeliest_kernel(const unsigned long long* __restrict__ d_best, int T,
+                                               const int32_t* __restrict__ row_tokens,
                                                Likeliest* __restrict__ out_picks) {
     const int t = (int) threadIdx.x;
     if (t < T) {
-        const unsigned long long packed = d_best[t];
-        out_picks[t].token = (packed != 0ull) ? (int32_t) (0xFFFFFFFFu - (uint32_t) (packed & 0xFFFFFFFFull)) : 0;
+        out_picks[t].token = vhead_row_token(row_tokens, d_best[t]);
         out_picks[t].prob = 1.0f;
     }
 }
 
-bool launch_stages(Q4BitplaneHead* h, const void* x_q8_1, int T, cudaStream_t s) {
+bool launch_stages(Q4BitplaneHead* h, const void* x_q8_1, int T, cudaStream_t s, const int32_t* states) {
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    const uint32_t* forbid = states ? h->forbid : nullptr;   // no states: every row
+    const int fw = h->forbid_words;
     const bool is_q6k = (h->type == kTypeQ6_K);
     const bool has_off = (h->type == kTypeQ4_K || h->type == kTypeQ5_K);
 
@@ -925,29 +960,35 @@ bool launch_stages(Q4BitplaneHead* h, const void* x_q8_1, int T, cudaStream_t s)
         if (ntiles == 1)
             vhead_stage1_tc_kernel<1, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best,
+                                                                 states, forbid, fw);
         else
             vhead_stage1_tc_kernel<1, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best,
+                                                                 states, forbid, fw);
     } else if (has_off) {
         if (ntiles == 1)
             vhead_stage1_tc_kernel<2, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best,
+                                                                 states, forbid, fw);
         else
             vhead_stage1_tc_kernel<2, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, h->m_tiled, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best,
+                                                                 states, forbid, fw);
     } else {
         if (ntiles == 1)
             vhead_stage1_tc_kernel<0, 1><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best,
+                                                                 states, forbid, fw);
         else
             vhead_stage1_tc_kernel<0, 2><<<grid_s1, 128, 0, s>>>(h->hi_tiled, h->d_tiled, nullptr, h->rho_sb, xq,
                                                                  h->d_x_norm_sb, h->d_x_sum, h->n_in, h->n_out, T,
-                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best);
+                                                                 h->d_max_lo, h->d_tile_hi, h->d_seed_best,
+                                                                 states, forbid, fw);
     }
 
     const dim3 grid_s2(32u, (unsigned) T);
@@ -956,25 +997,25 @@ bool launch_stages(Q4BitplaneHead* h, const void* x_q8_1, int T, cudaStream_t s)
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->d_seed_best, h->d_max_lo, h->d_best);
         vhead_stage2_tiles_kernel<kTypeQ6_K><<<grid_s2, 128, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->n_tiles,
-            h->d_max_lo, h->d_tile_hi, h->d_best);
+            h->d_max_lo, h->d_tile_hi, h->d_best, states, forbid, fw);
     } else if (h->type == kTypeQ4_K) {
         vhead_eval_seed_kernel<kTypeQ4_K><<<(unsigned) T, 32, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->d_seed_best, h->d_max_lo, h->d_best);
         vhead_stage2_tiles_kernel<kTypeQ4_K><<<grid_s2, 128, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->n_tiles,
-            h->d_max_lo, h->d_tile_hi, h->d_best);
+            h->d_max_lo, h->d_tile_hi, h->d_best, states, forbid, fw);
     } else if (h->type == kTypeQ5_K) {
         vhead_eval_seed_kernel<kTypeQ5_K><<<(unsigned) T, 32, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->d_seed_best, h->d_max_lo, h->d_best);
         vhead_stage2_tiles_kernel<kTypeQ5_K><<<grid_s2, 128, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->n_tiles,
-            h->d_max_lo, h->d_tile_hi, h->d_best);
+            h->d_max_lo, h->d_tile_hi, h->d_best, states, forbid, fw);
     } else {
         vhead_eval_seed_kernel<kTypeQ8_0><<<(unsigned) T, 32, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->d_seed_best, h->d_max_lo, h->d_best);
         vhead_stage2_tiles_kernel<kTypeQ8_0><<<grid_s2, 128, 0, s>>>(
             reinterpret_cast<const uint8_t*>(h->raw_w), xq, h->n_in, h->n_out, h->n_tiles,
-            h->d_max_lo, h->d_tile_hi, h->d_best);
+            h->d_max_lo, h->d_tile_hi, h->d_best, states, forbid, fw);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -1111,17 +1152,26 @@ bool q4_lm_head_sm120_argmax(Q4BitplaneHead* h, const void* x_q8_1, int T, int32
     if (h == nullptr || x_q8_1 == nullptr || out_tokens == nullptr || T < 1 || T > Q4BitplaneHead::kMaxT)
         return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    if (!launch_stages(h, x_q8_1, T, s)) return false;
+    if (!launch_stages(h, x_q8_1, T, s, nullptr)) return false;
     vhead_extract_tokens_kernel<<<1, 32, 0, s>>>(h->d_best, T, out_tokens);
     return cudaGetLastError() == cudaSuccess;
 }
 
-bool q4_lm_head_sm120_pick_likeliest(Q4BitplaneHead* h, const void* x_q8_1, int T, Likeliest* out_picks, void* stream) {
+void q4_lm_head_sm120_set_forbid(Q4BitplaneHead* h, const uint32_t* d_forbid, int words) {
+    if (h == nullptr) return;
+    h->forbid = d_forbid;
+    h->forbid_words = d_forbid ? words : 0;
+}
+
+bool q4_lm_head_sm120_pick_likeliest(Q4BitplaneHead* h, const void* x_q8_1, int T, Likeliest* out_picks, void* stream,
+                                     const int32_t* d_row_tokens, const int32_t* d_states) {
     if (h == nullptr || x_q8_1 == nullptr || out_picks == nullptr || T < 1 || T > Q4BitplaneHead::kMaxT)
         return false;
+    // states without the rows they forbid: the pick would be one the guard does not allow
+    if (d_states != nullptr && (h->forbid == nullptr || h->forbid_words != (h->n_out + 31) / 32)) return false;
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
-    if (!launch_stages(h, x_q8_1, T, s)) return false;
-    vhead_extract_likeliest_kernel<<<1, 32, 0, s>>>(h->d_best, T, out_picks);
+    if (!launch_stages(h, x_q8_1, T, s, d_states)) return false;
+    vhead_extract_likeliest_kernel<<<1, 32, 0, s>>>(h->d_best, T, d_row_tokens, out_picks);
     return cudaGetLastError() == cudaSuccess;
 }
 

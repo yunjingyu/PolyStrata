@@ -13966,7 +13966,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
         output_rows(0, m, xn_);
-        if (picks && head_ids_.empty() && !guard_on_ && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
+        if (picks && try_bitplane_picks(xn_, m, d_picks_ + r0, r0)) {
             ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                cs(st_)),
                "logits");
@@ -14983,6 +14983,10 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
     h_at_[0] = pos_;
     h_at_[1] = turn(pos_);
 
+    if (guard_on_) {   // the state the token leaves its sequence's text in, as eval() sends it
+        int s = guard_.after(guard_state(bound_), tokens[0]);
+        guard_rows(&s, 1);
+    }
     std::vector<int> key{picks ? 1 : 0};
     for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, 1));
 
@@ -15015,7 +15019,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
                 layer_tail(L, il, 1);
             }
             output_rows(0, 1, xn_);
-            if (picks && head_ids_.empty() && !guard_on_ && try_bitplane_picks(xn_, 1, d_picks_)) {
+            if (picks && try_bitplane_picks(xn_, 1, d_picks_, 0)) {
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
             } else {
                 head_lin(output_, xn_, logits_, 1, n_vocab_);
@@ -15043,6 +15047,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks) {
     for (int il = lo_; il < hi_; il = next_layer(il))
         stats_.gpu_experts += layers_[(size_t) il].moe ? n_used_ : 0;
     on_eval_done(pos_, 1);
+    guard_fed(bound_, tokens, 1);
     pos_ += 1;
     draft_pos_ = pos_;
     stats_.tokens += 1;
@@ -15112,7 +15117,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             else output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
-            if (picks && head_ids_.empty() && !guard_on_ && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_)) {
+            if (picks && try_bitplane_picks(h + (size_t) (m - 1) * n_embd_, 1, d_picks_, 0)) {
                 if (!uma_picks)
                     ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
                 return;
@@ -15893,18 +15898,19 @@ void Engine::window(const int32_t* tokens, int t) {
     }
     float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
     output_rows(0, t, h);
-    if (picks && head_ids_.empty() && !guard_on_ && try_bitplane_picks(h, t, d_picks_)) {
+    if (guard_on_) {   // row r's text: the sequence's, then the window's tokens to r
+        int gs[kStageRows], s = guard_state(bound_);
+        if (t > kStageRows) throw std::logic_error("window: more tokens than the guard's states");
+        for (int r = 0; r < t; ++r) gs[r] = s = guard_.after(s, tokens[r]);
+        guard_rows(gs, t);
+    }
+    if (picks && try_bitplane_picks(h, t, d_picks_, 0)) {
         ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
            "logits");
         if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     } else {
         head_lin(output_, h, wlogits_, t, n_vocab_);
-        if (guard_on_) {   // row r's text: the sequence's, then the window's tokens to r
-            int gs[8], s = guard_state(bound_);
-            for (int r = 0; r < t; ++r) gs[r] = s = guard_.after(s, tokens[r]);
-            guard_rows(gs, t);
-            guard_mask(wlogits_, t);
-        }
+        guard_mask(wlogits_, t);
         finish_logits(wlogits_, t);
         if (picks) {
             likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);

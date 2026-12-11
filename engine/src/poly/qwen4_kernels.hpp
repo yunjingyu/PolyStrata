@@ -253,13 +253,16 @@ void q4_loop_cd_hidden(float* s_final, const float* s_ref, float omega,
 size_t q4_head2_bytes(int64_t n_rows);
 /// Bytes of the scratch q4_head2_pick() takes.
 size_t q4_head2_scratch_bytes(int64_t n_rows);
-/// The copy of n_rows Q6_K rows of n_in (2,048) values: 2-bit levels, an FP16 scale a 32 values.
-void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, void* stream);
+/// The head types the copy is made of: Q6_K (14) and Q8_0 (8).
+bool q4_head2_type_supported(uint32_t type);
+/// The copy of n_rows rows of n_in (2,048) values of a head of that type: 2-bit levels, an FP16 scale a 32 values.
+void q4_head2_pack(const void* head, uint32_t type, int n_in, int64_t n_rows, void* copy, void* stream);
 /// The guess for the head's input x (2,048 floats): every row scored from the copy, the ones within 5 of the best
-/// (64 at most) from the Q6_K rows, the best of those into *out with its softmax probability, the other rows at
-/// their copy's scores.  *out may be mapped host memory.
-void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, void* scratch,
-                   Likeliest* out, void* stream);
+/// (64 at most) from the head's rows, the best of those into *out with its softmax probability, the other rows at
+/// their copy's scores.  *out may be mapped host memory.  row_tokens: the token of each row, rising, where the rows
+/// are only some tokens' (--vocab-keep, output_token_ids); nullptr where row r is token r.
+void q4_head2_pick(const void* copy, const void* head, uint32_t type, const float* x, int64_t n_rows, void* scratch,
+                   const int32_t* row_tokens, Likeliest* out, void* stream);
 
 // ---- 8. Native Unrotated NVFP4-G16 KV Cache Kernels (--kv nvfp4, SM80+ CUDA; qwen4.cu) ----
 

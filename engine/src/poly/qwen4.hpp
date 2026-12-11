@@ -110,7 +110,7 @@ protected:
 #if !defined(STRATA_GPU_METAL)
     bool pick_guess(Likeliest* out) override;   // the 2-bit draft head (STRATA_QWEN4_DRAFT_HEAD2=1); not on Metal
     void prepare_lm_head() override;            // opt-in STRATA_POLY_LM_HEAD_SM120=1 bit-plane LM head
-    bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
+    bool try_bitplane_picks(const float* h, int rows, Likeliest* out, int row0 = 0) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
     void on_copy_seq(int from, int to) override;

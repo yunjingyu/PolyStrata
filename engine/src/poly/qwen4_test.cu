@@ -2173,13 +2173,34 @@ float h2_q6k_host(const uint8_t* b, int i) {
     return d * (float) sc[(l >> 4) + 2 * quad] * (float) (q - 32);
 }
 
-void test_head2_pick(cudaStream_t st) {
+// q8: a Q8_0 head (64 blocks of 34 bytes a row, as Unsloth's files have it), whose rows are only some tokens' (row r is
+// token 2 r + 5): the pick comes back as its row's token
+void test_head2_pick(cudaStream_t st, bool q8 = false) {
     std::mt19937 rng(4242);   // its own: the other tests' draws do not change its inputs
     const int n_in = 2048, nb = n_in / 256;
     const int64_t n_rows = 5000;   // not a whole number of score blocks
-    std::vector<uint8_t> head((size_t) n_rows * nb * 210);
-    std::uniform_int_distribution<int> byte(0, 255), scale(-64, 64);
-    for (int64_t r = 0; r < n_rows; ++r)
+    const size_t row_b = q8 ? (size_t) (n_in / 32) * 34 : (size_t) nb * 210;
+    const uint32_t type = q8 ? 8u : 14u;
+    std::vector<uint8_t> head((size_t) n_rows * row_b);
+    std::uniform_int_distribution<int> byte(0, 255), scale(-64, 64), q8v(-127, 127);
+    const auto val = [&](int64_t r, int i) {
+        const uint8_t* row = head.data() + (size_t) r * row_b;
+        if (!q8) return h2_q6k_host(row + (size_t) (i / 256) * 210, i % 256);
+        const uint8_t* b = row + (size_t) (i / 32) * 34;
+        __half_raw hr;
+        std::memcpy(&hr.x, b, 2);
+        return __half2float(__half(hr)) * (float) (int8_t) b[2 + i % 32];
+    };
+    for (int64_t r = 0; q8 && r < n_rows; ++r)
+        for (int b = 0; b < n_in / 32; ++b) {
+            uint8_t* blk = head.data() + (size_t) r * row_b + (size_t) b * 34;
+            const __half d = __float2half(0.004f);
+            std::memcpy(blk, &d, 2);
+            for (int k = 0; k < 32; ++k) blk[2 + k] = (uint8_t) (int8_t) q8v(rng);
+        }
+    std::vector<int32_t> tokens((size_t) n_rows);
+    for (int64_t r = 0; r < n_rows; ++r) tokens[(size_t) r] = (int32_t) (2 * r + 5);
+    for (int64_t r = 0; !q8 && r < n_rows; ++r)
         for (int b = 0; b < nb; ++b) {
             uint8_t* blk = head.data() + ((size_t) r * nb + b) * 210;
             for (int k = 0; k < 192; ++k) blk[k] = (uint8_t) byte(rng);
@@ -2196,7 +2217,12 @@ void test_head2_pick(cudaStream_t st) {
     ck(cudaMalloc(&d_x, n_in * sizeof(float)), "m");
     ck(cudaMalloc(&d_out, sizeof(Likeliest)), "m");
     ck(cudaMemcpy(d_head, head.data(), head.size(), cudaMemcpyHostToDevice), "c");
-    q4_head2_pack(d_head, n_in, n_rows, d_copy, st);
+    int32_t* d_tokens = nullptr;
+    if (q8) {
+        ck(cudaMalloc(&d_tokens, tokens.size() * sizeof(int32_t)), "m");
+        ck(cudaMemcpy(d_tokens, tokens.data(), tokens.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "c");
+    }
+    q4_head2_pack(d_head, type, n_in, n_rows, d_copy, st);
     // half the trials: x leans towards one row, as a model's output does towards its likely token (a clear best, the
     // probability checked to 0.05); the other half: x at random, uniform rows' worst case for the copy (the best
     // checked, the probability only to 0.25: rows near the best that the copy scores low count at the copy's score)
@@ -2210,22 +2236,29 @@ void test_head2_pick(cudaStream_t st) {
             double nn = 0.0;
             std::vector<float> w((size_t) n_in);
             for (int i = 0; i < n_in; ++i) {
-                w[(size_t) i] = h2_q6k_host(head.data() + ((size_t) planted * nb + i / 256) * 210, i % 256);
+                w[(size_t) i] = val(planted, i);
                 nn += (double) w[(size_t) i] * w[(size_t) i];
             }
             for (int i = 0; i < n_in; ++i) x[(size_t) i] = 0.3f * x[(size_t) i] + (float) (40.0 * w[(size_t) i] / nn);
         }
         ck(cudaMemcpyAsync(d_x, x.data(), n_in * sizeof(float), cudaMemcpyHostToDevice, st), "c");
-        q4_head2_pick(d_copy, d_head, d_x, n_rows, d_scr, d_out, st);
+        q4_head2_pick(d_copy, d_head, type, d_x, n_rows, d_scr, d_tokens, d_out, st);
         Likeliest got{};
         ck(cudaMemcpyAsync(&got, d_out, sizeof(got), cudaMemcpyDeviceToHost, st), "c");
         ck(cudaStreamSynchronize(st), "sync");
+        if (q8) {   // the row's token, back to its row
+            if (got.token < 5 || (got.token - 5) % 2 != 0) {
+                std::fprintf(stderr, "FAIL q4_head2_pick trial %d: token %d is no row's token\n", t, got.token);
+                std::exit(1);
+            }
+            got.token = (got.token - 5) / 2;
+        }
         std::vector<double> lg((size_t) n_rows);
         int64_t best = 0;
         for (int64_t r = 0; r < n_rows; ++r) {
             double a = 0.0;
             for (int i = 0; i < n_in; ++i)
-                a += (double) h2_q6k_host(head.data() + ((size_t) r * nb + i / 256) * 210, i % 256) * x[(size_t) i];
+                a += (double) val(r, i) * x[(size_t) i];
             lg[(size_t) r] = a;
             if (a > lg[(size_t) best]) best = r;
         }
@@ -2248,8 +2281,9 @@ void test_head2_pick(cudaStream_t st) {
         std::exit(1);
     }
     cudaFree(d_head); cudaFree(d_copy); cudaFree(d_scr); cudaFree(d_x); cudaFree(d_out);
-    std::printf("PASS head2_pick (%d of %d the exact best; probabilities within 0.05 leaning, 0.25 random)\n", exact,
-                trials);
+    if (d_tokens) cudaFree(d_tokens);
+    std::printf("PASS head2_pick %s (%d of %d the exact best; probabilities within 0.05 leaning, 0.25 random)\n",
+                q8 ? "Q8_0, rows of some tokens" : "Q6_K", exact, trials);
 }
 
 #if !defined(STRATA_GPU_METAL)
@@ -3428,6 +3462,7 @@ int main(int argc, char** argv) {
     test_loop_kernels(rng, st);
     test_loop_adapter_loader(rng, st);
     test_head2_pick(st);
+    test_head2_pick(st, true);
     test_kv_nvfp4(rng, st);
     test_batch_kv_f16(rng, st);
 #if !defined(STRATA_GPU_SYCL)
