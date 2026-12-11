@@ -2956,6 +2956,96 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     out->prob = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
 }
 
+// top_lists(): a score's place is the whole scores it is under its row's highest, 32 for that far or further (and
+// for what is no number).  It does not rise with the score, so the tokens of the places up to one are the row's
+// highest scores, none left out.
+__device__ __forceinline__ int top_place(float m, float v) { return (int) fminf(m - v, 32.0f); }
+
+// one(score, token) of each of the row's tokens that are this thread's, four scores a read where the row is aligned
+// (likeliest_kernel's reads).
+template <class F>
+__device__ __forceinline__ void top_each(const float* __restrict__ x, int n, F&& one) {
+    const int n4 = ((uintptr_t) x & 15) == 0 ? n / 4 : 0;   // the rest one at a time
+    const float4* __restrict__ x4 = (const float4*) x;
+#pragma unroll 4
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = x4[i];
+        one(v.x, 4 * i);
+        one(v.y, 4 * i + 1);
+        one(v.z, 4 * i + 2);
+        one(v.w, 4 * i + 3);
+    }
+    for (int i = 4 * n4 + threadIdx.x; i < n; i += blockDim.x) one(x[i], i);
+}
+
+// top_lists(): a block a row, three passes over it.  The row's highest score; each thread's count of the tokens in
+// each of the 32 places, sixteen bits a place in eight registers (a count in memory, the thread's own or shared,
+// took a pass of 110 us where this takes 10: nsys, RTX 5060 Ti, 248,320 scores); then the tokens of the places up
+// to the one that brings the count to kTopListWant are listed.  A place is one score wide and the list has room
+// for sixteen times kTopListWant, so the place that reaches the count seldom overfills it.
+__global__ void __launch_bounds__(1024) top_list_kernel(const float* __restrict__ x, int n, TopList* __restrict__ out) {
+    x += size_t(blockIdx.x) * n;
+    out += blockIdx.x;
+    __shared__ float part[32];
+    __shared__ int by_warp[32][32];
+    __shared__ int total[32];
+    __shared__ int upto, count;
+    const int tid = threadIdx.x;
+    float m = -INFINITY;
+    top_each(x, n, [&](float v, int) { m = fmaxf(m, v); });
+    m = block_max(m, part);
+    uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, c5 = 0, c6 = 0, c7 = 0;
+    top_each(x, n, [&](float v, int) {
+        const int p = top_place(m, v);
+        const uint64_t one = 1ull << ((p & 3) * 16);
+        const int r = p >> 2;   // 8: no place
+        c0 += r == 0 ? one : 0ull;
+        c1 += r == 1 ? one : 0ull;
+        c2 += r == 2 ? one : 0ull;
+        c3 += r == 3 ? one : 0ull;
+        c4 += r == 4 ? one : 0ull;
+        c5 += r == 5 ? one : 0ull;
+        c6 += r == 6 ? one : 0ull;
+        c7 += r == 7 ? one : 0ull;
+    });
+    const uint64_t c[8] = {c0, c1, c2, c3, c4, c5, c6, c7};
+#pragma unroll
+    for (int p = 0; p < 32; ++p) {
+        int v = (int) ((c[p >> 2] >> ((p & 3) * 16)) & 0xffffull);
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o, WARP);
+        if ((tid & 31) == 0) by_warp[tid >> 5][p] = v;
+    }
+    __syncthreads();
+    if (tid < 32) {   // a lane a place
+        int sum = 0;
+        for (int w = 0; w < int(blockDim.x) / WARP; ++w) sum += by_warp[w][tid];
+        total[tid] = sum;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int p = 0, sum = 0;
+        for (; p < 31; ++p) {
+            sum += total[p];
+            if (sum >= kTopListWant) break;
+        }
+        upto = p;   // 31: the row has fewer within 32 of its highest, and those are its list
+        count = 0;
+    }
+    __syncthreads();
+    const int last = upto;
+    top_each(x, n, [&](float v, int i) {
+        if (top_place(m, v) > last) return;
+        const int at = atomicAdd(&count, 1);
+        if (at < kTopListCap) {
+            out->id[at] = i;
+            out->logit[at] = v;
+        }
+    });
+    __syncthreads();
+    if (tid == 0) out->count = count;
+}
+
 __global__ void mul_sigmoid_kernel(float* __restrict__ acc, const float* __restrict__ g, int n, int g_stride,
                                    bool one_gate) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -5585,6 +5675,50 @@ void likeliest(const float* logits, int n, Likeliest* out, void* stream) {
 
 void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) {
     likeliest_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, out);
+}
+
+void top_lists(const float* logits, int n, int rows, TopList* out, void* stream) {
+    top_list_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, out);
+}
+
+namespace {
+__global__ void head_unset_kernel(float* y, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __int_as_float(0xff800000);   // -inf
+}
+__global__ void head_spread_kernel(const float* src, int nc, const int32_t* ids, float* y, int n_full) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nc) y[(size_t) blockIdx.y * n_full + ids[i]] = src[(size_t) blockIdx.y * nc + i];
+}
+}  // namespace
+
+void head_spread(const float* src, int nc, const int32_t* ids, float* y, int n_full, int rows, void* stream) {
+    if (rows <= 0 || n_full <= 0) return;
+    const size_t n = (size_t) n_full * rows;
+    head_unset_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(y, n);
+    if (nc <= 0) return;
+    for (int r = 0; r < rows; r += 65535)
+        head_spread_kernel<<<dim3(grid(nc, 256), std::min(65535, rows - r)), 256, 0, cs(stream)>>>(
+            src + (size_t) r * nc, nc, ids, y + (size_t) r * n_full, n_full);
+}
+
+namespace {
+__global__ void guard_mask_kernel(float* y, int n_full, const int32_t* states, const int32_t* off,
+                                  const int32_t* ids) {
+    const int s = states[blockIdx.y];
+    if (s <= 0) return;
+    const int end = off[s];
+    for (int i = off[s - 1] + blockIdx.x * blockDim.x + threadIdx.x; i < end; i += gridDim.x * blockDim.x)
+        y[(size_t) blockIdx.y * n_full + ids[i]] = __int_as_float(0xff800000);   // -inf
+}
+}  // namespace
+
+void guard_mask(float* y, int n_full, int rows, const int32_t* states, const int32_t* off, const int32_t* ids,
+                void* stream) {
+    // a fixed grid, whatever the states: the launch is the same each time a CUDA graph replays it
+    for (int r = 0; r < rows; r += 65535)
+        guard_mask_kernel<<<dim3(4, std::min(65535, rows - r)), 256, 0, cs(stream)>>>(
+            y + (size_t) r * n_full, n_full, states + r, off, ids);
 }
 
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {

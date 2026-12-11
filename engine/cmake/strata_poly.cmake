@@ -362,6 +362,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_poly_driver}
                                            Threads::Threads)
   _strata_poly_attach_stack(strata-poly)
+  if(WIN32 AND STRATA_ENABLE_CUDA)
+    target_compile_definitions(strata-poly PRIVATE STRATA_STUDIO_CUDA_BUDGET=1)
+    target_link_libraries(strata-poly PRIVATE dxgi)
+  endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

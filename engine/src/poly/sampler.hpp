@@ -76,7 +76,59 @@ public:
             logits = pen_.data();
         }
         if (s.temperature <= 0.f) return most_likely(logits, n_vocab);
+        return draw(logits, n_vocab, s, rng);
+    }
 
+    /// Whether pick_listed() can stand in for pick(): the k best are kept, and nothing raises a score, so a token
+    /// outside a list of the highest scores cannot come to be among the k best.
+    static bool listable(const Sampling& s) {
+        return s.top_k > 0 && s.top_k <= 64 && s.logit_bias.empty() &&
+               (!penalizes(s) || (s.penalty_repeat >= 1.f && s.penalty_freq >= 0.f && s.penalty_present >= 0.f));
+    }
+
+    /// pick() of a row from the list of its highest scores (the card's TopList: `count` ids and scores in no order,
+    /// every token whose score is at least the list's lowest).  -1 where the list does not settle it: fewer than k
+    /// of its tokens are still over the list's lowest score after the penalties, and pick() of the row's scores
+    /// is to be asked.  Otherwise the token pick() would return, the same draw of rng.
+    int pick_listed(const int32_t* ids, const float* logit, int count, const Sampling& s,
+                    const std::vector<int32_t>& history, std::mt19937_64& rng) {
+        if (count < 1 || !listable(s)) return -1;
+        float floor = logit[0];
+        cand_.resize((size_t) count);
+        for (int i = 0; i < count; ++i) {
+            cand_[(size_t) i] = {logit[i], ids[i]};
+            floor = std::min(floor, logit[i]);
+        }
+        if (penalizes(s)) {
+            const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
+            seen_.clear();
+            for (size_t i = history.size() - n; i < history.size(); ++i)
+                if (history[i] >= 0) ++seen_[history[i]];
+            for (Cand& c : cand_) {
+                const auto it = seen_.find(c.id);
+                if (it == seen_.end()) continue;
+                c.logit = c.logit <= 0.f ? c.logit * s.penalty_repeat : c.logit / s.penalty_repeat;
+                c.logit -= (float) it->second * s.penalty_freq + s.penalty_present;
+            }
+        }
+        auto by_logit = [](const Cand& a, const Cand& b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
+        const size_t k = s.temperature <= 0.f ? 1 : (size_t) s.top_k;
+        if (cand_.size() < k) return -1;
+        std::partial_sort(cand_.begin(), cand_.begin() + (std::ptrdiff_t) k, cand_.end(), by_logit);
+        // a token outside the list scores under the list's lowest, before the penalties and so after them
+        if (!(cand_[k - 1].logit > floor)) return -1;
+        cand_.resize(k);
+        if (s.temperature <= 0.f) return cand_[0].id;
+        return draw_kept(s, rng);
+    }
+
+private:
+    struct Cand {
+        float logit;
+        int id;
+    };
+
+    int draw(const float* logits, int n_vocab, const Sampling& s, std::mt19937_64& rng) {
         // The k best, the best first and of equals the lower id.  A token is a candidate only when it beats the
         // worst of the k so far, which is the heap's first; most of a vocabulary never does.
         auto by_logit = [](const Cand& a, const Cand& b) { return a.logit != b.logit ? a.logit > b.logit : a.id < b.id; };
@@ -93,7 +145,11 @@ public:
             std::push_heap(cand_.begin(), cand_.end(), by_logit);
         }
         std::sort_heap(cand_.begin(), cand_.end(), by_logit);
+        return draw_kept(s, rng);
+    }
 
+    // cand_ holds the k best, the best first: top-p, min-p, temperature, then the draw
+    int draw_kept(const Sampling& s, std::mt19937_64& rng) {
         if (s.top_p < 1.f) {
             softmax();
             double cum = 0.0;
@@ -117,12 +173,6 @@ public:
         softmax();
         return cand_[std::discrete_distribution<size_t>(p_.begin(), p_.end())(rng)].id;
     }
-
-private:
-    struct Cand {
-        float logit;
-        int id;
-    };
 
     static bool penalizes(const Sampling& s) {
         return s.penalty_last_n != 0 &&
