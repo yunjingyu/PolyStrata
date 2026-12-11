@@ -1487,6 +1487,11 @@ protected:
     long long* at_ = nullptr;     ///< on the card: {pos(), turn(pos())}, and the same for a window's later tokens
     long long* h_at_ = nullptr;   ///< pinned
     bool recording_ = false;      ///< a layer's launches are being recorded: positions are read from at_
+    int room_ahead_ = 0;          ///< a recording at pos() + this many rows (a guess of the draft block): room() covers it
+    bool draft_picked_ = false;   ///< draft_step() launched the guess's pick itself (in its recording): draft() does not
+    /// run()'s `replayed` for a caller outside it: `work` recorded under made[key] and launched, or (no VRAM for the
+    /// recording) run unrecorded.  True when a recording was launched.
+    bool replay_or_run(std::vector<void*>& made, size_t key, const std::function<void()>& work);
     bool recorded_ = false;       ///< took_record()
 
     // geometry

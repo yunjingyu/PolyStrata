@@ -244,9 +244,8 @@ __global__ void __launch_bounds__(256)
 q4_gr_norm_kernel(float* r, const float* block_out,
                   const float* prev_inject, const float* __restrict__ w_norm,
                   float* xn, QB* xq,
-                  int n_embd, int hc, float eps) {
+                  int n_embd, int hc, float eps, int ahead) {
     pdl_trigger();
-    pdl_wait();
     __shared__ float part[8];
     const int b = blockIdx.x;
     const int t = b / hc;
@@ -257,6 +256,19 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     float* r_row = r + row_off;
     float* xn_row = xn + row_off;
     const float* wn = w_norm + w_off;
+    // A thread's up-to-8 norm weights, which no launch before this one writes, are loaded while the kernel waits
+    // (pdl.hpp): eight reads one after another, each from DRAM, were a quarter of the kernel's time after the wait
+    // (RTX 5060 Ti: 7.2 us a launch to 5.5).  The values and their order are the loop's.  Only here among the
+    // hyper-connection's kernels: this one has 4096 threads, and the launch it waits for loses nothing to them;
+    // the down kernel's 33,280 reading early cost this kernel, which they wait for, 2.5 us and saved themselves 1.6.
+    // STRATA_QWEN4_GR_NORM_AHEAD=0: off.
+    float wpre[8];
+    const bool pre = ahead && n_embd <= 2048;
+    if (pre) {
+        int k = 0;
+        for (int i = tid; i < n_embd; i += 256, ++k) wpre[k] = __ldg(wn + i);
+    }
+    pdl_wait();
 
     float gw = 0.0f;
     const float* bo = nullptr;
@@ -287,7 +299,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         }
         k = 0;
         for (int i = tid; i < n_embd; i += 256, ++k) {
-            const float xi = cached[k] * inv * __ldg(wn + i);
+            const float xi = cached[k] * inv * (pre ? wpre[k] : __ldg(wn + i));
             xn_row[i] = xi;
             if constexpr (QUANT) q8_put(q_base, i, xi);
         }
@@ -2859,6 +2871,14 @@ q4_mul_sigmoid_q8_1_kernel(const float* att, const float* qg, QB* q8, int head_d
 
 // ---- Host Launch Wrappers ----
 
+static int gr_norm_ahead() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_QWEN4_GR_NORM_AHEAD");
+        return strata::kernels::kPdlPrefetch && !(e && e[0] == '0') ? 1 : 0;
+    }();
+    return v;
+}
+
 void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
                       int n_embd, int hc, int rows, float eps, void* stream) {
     if (rows <= 0) return;
@@ -2867,11 +2887,11 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
-                   n_embd, hc, eps);
+                   n_embd, hc, eps, gr_norm_ahead());
     } else {
         launch_pdl(q4_gr_norm_kernel<false, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr,
-                   n_embd, hc, eps);
+                   n_embd, hc, eps, gr_norm_ahead());
     }
     launched("q4_gr_norm_quant");
 }
@@ -2891,10 +2911,10 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
         launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps);
+                   r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps, gr_norm_ahead());
     } else {
         launch_pdl(q4_gr_norm_kernel<true, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
-                   r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps);
+                   r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps, gr_norm_ahead());
     }
     launched("q4_gr_write_norm_quant");
 }

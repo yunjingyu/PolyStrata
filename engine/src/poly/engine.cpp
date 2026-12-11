@@ -10439,6 +10439,18 @@ void Engine::bell_serve() {
             moved = Clock::now();
             continue;
         }
+        // STRATA_POLY_BELL_QUERY_EVERY=N: the card is asked for the token's end at every Nth look at the bell.  For a
+        // profiler that records each CUDA call: under this loop's 400,000 queries a second nsys (CUPTI's 129
+        // buffers) dropped 1.5 million records, the kernels' among them, and kept two seconds of a six-second answer.
+        static const unsigned query_every = [] {
+            const char* v = std::getenv("STRATA_POLY_BELL_QUERY_EVERY");
+            const int n = v ? std::atoi(v) : 1;
+            return (unsigned) (n > 1 ? n : 1);
+        }();
+        if (query_every > 1 && spins % query_every != 0) {
+            strata_cpu_pause();
+            continue;
+        }
         const cudaError_t q = cudaEventQuery((cudaEvent_t) ev_bell_);
         if (q == cudaSuccess) {
             bell_pending_ = false;
@@ -12666,7 +12678,7 @@ int Engine::room(int n) const { return (int) std::min<int64_t>(int64_t(1024) << 
 
 int Engine::room_key(int n) const {
     int key = 0;
-    for (int64_t r = 1024; r < pos_ + n; r *= 2) ++key;
+    for (int64_t r = 1024; r < pos_ + n + room_ahead_; r *= 2) ++key;
     return key;
 }
 
@@ -12880,6 +12892,15 @@ void Engine::graph_room() {
 // card), so `work` runs again unrecorded: a step's host side is the same each time it is recorded or run (layer_head()
 // and layer_tail() keep no host state across a call: moe_left_ is never set in step(), whose whole_rec_ is false, and
 // next_layer() brings pass_ back to 0).  STRATA_POLY_STEP_RECORD_FAIL=N (tests) fails every Nth recording that way.
+bool Engine::replay_or_run(std::vector<void*>& made, size_t key, const std::function<void()>& work) {
+    if (made.size() <= key) made.resize(key + 1, nullptr);
+    if (!made[key]) made[key] = record(work);
+    if (!made[key]) return false;   // run unrecorded (run_direct())
+    on_graph_launch();
+    ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");
+    return true;
+}
+
 bool Engine::step_replay(std::map<std::vector<int>, void*>& in, const std::vector<int>& key,
                          const std::function<void()>& work) {
     const auto it = in.find(key);
@@ -16144,7 +16165,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     draft_step(token, i);
     // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
     // where the block is unsure, four times what the block takes.  An architecture may pick it its own way.
-    if (!pick_guess(h_guess_)) likeliest(logits_, draft_rows(), h_guess_, st_);
+    if (!std::exchange(draft_picked_, false) && !pick_guess(h_guess_)) likeliest(logits_, draft_rows(), h_guess_, st_);
 #if defined(STRATA_GPU_METAL)
     if (draft_bell_pending_) {
         draft_bell_pending_ = false;

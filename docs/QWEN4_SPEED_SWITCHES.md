@@ -41,11 +41,39 @@ STRATA_QWEN4_DRAFT_HEAD2=1
 The two copies of the output matrix take about 430 MiB, so a 16 GB card keeps about 250 fewer experts in VRAM
 (7,053 to about 6,800 with QB2-NVFP4). The numbers above include that.
 
+## A fourth switch: the MTP block's guesses recorded
+
+```
+STRATA_QWEN4_DRAFT_GRAPH=1
+```
+
+A guess of Qwen4's MTP block is some forty kernels of a few microseconds each, and the host handed them to the GPU
+one by one, slower than the GPU ran them. With the switch a guess is three recordings (up to the router, the shared
+expert, after the routed experts with the 2-bit head's pick), replayed with one call each, as a decode pass records a
+layer the host routes. Greedy and sampling; no VRAM.
+
+Also in this branch, with no switch: the hyper-connection's norm kernel loads its norm weights while it waits for the
+kernel before it (`STRATA_QWEN4_GR_NORM_AHEAD=0` turns that off). The results are the same bit for bit.
+
+Both together, with the three switches above already on (same card, model and prompts, greedy, 27 answers each, one
+executable with the two turned off and on):
+
+| | Off | On | Change |
+|---|---|---|---|
+| A decode step | 16.04 ms | 15.74 ms | -1.9% |
+| Speed | 179.9 tok/s | 182.5 tok/s | +1.5% |
+
+A guess went from 901 to 813 microseconds and the norm kernel from 7.2 to 5.5. Which guesses are right changes from
+run to run, so the time of a step is the steadier of the two rows.
+
 ## What else this branch carries
 
 - `--vocab-keep FILE` and its guard: limit the output to the tokens listed in a file.
 - `STRATA_POLY_BELL_ROWS`: the doorbell's row limit for batch MTP.
 - `STRATA_POLY_MAIN_VRAM_LIMIT_MIB`: a VRAM budget set by a host application.
+- `STRATA_POLY_BELL_QUERY_EVERY=N`: for profiling only. The doorbell's wait loop asks the GPU whether the pass is
+  done on every spin, some 400,000 times a second, and Nsight Systems drops kernel records under that many API
+  calls; `4096` keeps a whole answer's trace. It makes a step about 5% longer.
 
 ## Where the time went
 
