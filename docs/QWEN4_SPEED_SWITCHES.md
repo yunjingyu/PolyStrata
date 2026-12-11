@@ -33,10 +33,13 @@ STRATA_QWEN4_DRAFT_HEAD2=1
   full copy.
 - `STRATA_POLY_LM_HEAD_SM120=1` (PolyStrata's own). The bit-plane output head for RTX 50 cards. It gives the most
   likely token only, so it works for greedy decoding and needs the switch above when the model has an MTP block.
-  278 MiB of VRAM.
+  278 MiB of VRAM. With `--vocab-keep` it holds the kept tokens' rows only (172 MiB for 153,927 tokens) and leaves out
+  on the card the tokens the vocab guard forbids.
 - `STRATA_QWEN4_DRAFT_HEAD2=1` (PolyStrata's own; changed here to work with a separate MTP file, `--draft-model`). A
   2-bit copy of the output matrix for the MTP block's guesses, so a guess can be any token and not only one of the
-  first 131,072. Greedy and sampling. 152 MiB of VRAM.
+  first 131,072. Greedy and sampling. 152 MiB of VRAM. It reads a Q6_K output matrix, or a Q8_0 one as Unsloth's files
+  have it, and with `--vocab-keep` the kept tokens' rows (94 MiB for 153,927 tokens). Korean needs it most: in a Korean
+  paragraph 69 of 116 tokens were past the first 131,072, in an English one none.
 
 The two copies of the output matrix take about 430 MiB, so a 16 GB card keeps about 250 fewer experts in VRAM
 (7,053 to about 6,800 with QB2-NVFP4). The numbers above include that.
@@ -66,9 +69,36 @@ executable with the two turned off and on):
 A guess went from 901 to 813 microseconds and the norm kernel from 7.2 to 5.5. Which guesses are right changes from
 run to run, so the time of a step is the steadier of the two rows.
 
+## Everything on: a run config
+
+The server (`terminal/serve/server.py`) hands the engine a config's `"args"` and `"env"`. With the four switches, a
+separate MTP file and the output limited to Korean, English and Russian, the model's `strata-<model>.json` holds:
+
+```json
+"args": ["--model", "QB2-NVFP4/Qwen4-35B-A3B-QB2-NVFP4-00001-of-00002.gguf",
+         "--draft-model", "MTP/mtp-Qwen4-35B-A3B-QB2-4Q.gguf",
+         "--vocab-keep", "vocab/ko-en-ru.ids.txt",
+         "--max-context", "38836", "--kv", "fp16", "--window", "6",
+         "--expert-profile", "expert-use.txt", "--conversation-cache-mib", "auto"],
+"env": {"STRATA_POLY_CARD_PICKS": "1", "STRATA_POLY_LM_HEAD_SM120": "1",
+        "STRATA_QWEN4_DRAFT_HEAD2": "1", "STRATA_QWEN4_DRAFT_GRAPH": "1"}
+```
+
+The files are in [BaireDon/Qwen4-35B-A3B-QB2-GGUF](https://huggingface.co/BaireDon/Qwen4-35B-A3B-QB2-GGUF). The
+doorbell needs no switch. One Korean chat question with thinking on, sampled (temperature 0.7, top-p 0.8, top-k 20),
+three answers a model, RTX 5060 Ti 16 GB, this config:
+
+| Model | Tokens/s | MTP acceptance |
+|---|---|---|
+| QB2-NVFP4 | 146.5 | 0.54 |
+| GSQ IQ3_XXS (its own MTP block) | 165.4 | 0.56 |
+| Unsloth UD-Q4_K_M (Unsloth's MTP file) | 119.2 | 0.62 |
+
 ## What else this branch carries
 
-- `--vocab-keep FILE` and its guard: limit the output to the tokens listed in a file.
+- `--vocab-keep FILE` and its guard: limit the output to the tokens listed in a file. The four switches stay on with
+  it: the bit-plane head and the 2-bit head are made of the kept rows, and the guard's forbidden tokens are left out
+  on the card.
 - `STRATA_POLY_BELL_ROWS`: the doorbell's row limit for batch MTP.
 - `STRATA_POLY_MAIN_VRAM_LIMIT_MIB`: a VRAM budget set by a host application.
 - `STRATA_POLY_BELL_QUERY_EVERY=N`: for profiling only. The doorbell's wait loop asks the GPU whether the pass is

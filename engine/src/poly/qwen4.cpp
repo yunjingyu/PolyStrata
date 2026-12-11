@@ -794,18 +794,25 @@ void Qwen4::load_drafter() {
     const char* h2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
     // (not with --no-draft, --window 1 or a DFlash2 drafter: the block does not guess then)
     // (a standalone MTP block's file, dg_, guesses as the one in the model's file does)
+    // An output of only some tokens' rows (head_ids_: --vocab-keep, output_token_ids): the copy is of those rows, and
+    // the pick gives its row's token (d_head_ids_).  A vocab guard is not read here: a guess it forbids is one the
+    // window refuses.
+    const int h2_rows = head_ids_.empty() ? (opt_.draft_vocab > 0 ? std::min(opt_.draft_vocab, n_vocab_) : n_vocab_)
+                                          : (opt_.draft_vocab > 0 ? head_rows_below(opt_.draft_vocab)
+                                                                  : (int) head_ids_.size());
     if (h2 && h2[0] == '1' && opt_.draft && opt_.window != 1 && (opt_.draft_model.empty() || dg_ != nullptr) && output_.p &&
-        head_ids_.empty() &&
-        output_.type == 14u /* Q6_K */ && output_.n_in == 2048) {
-        head2_rows_ = opt_.draft_vocab > 0 ? std::min(opt_.draft_vocab, n_vocab_) : n_vocab_;
+        h2_rows > 0 &&
+        q4_head2_type_supported(output_.type) /* Q6_K, or Q8_0 as Unsloth's files have it */ && output_.n_in == 2048) {
+        head2_rows_ = h2_rows;
         head2_ = dmalloc(q4_head2_bytes(head2_rows_), "the draft head's 2-bit copy");
         head2_scratch_ = dmalloc(q4_head2_scratch_bytes(head2_rows_), "scratch");
-        q4_head2_pack(output_.p, output_.n_in, head2_rows_, head2_, st_);
+        q4_head2_pack(output_.p, output_.type, output_.n_in, head2_rows_, head2_, st_);
         ck(cudaStreamSynchronize(cs(st_)), "the draft head's 2-bit copy");
         std::fprintf(stderr,
-                     "strata-poly: qwen4: the draft block's guesses from a 2-bit copy of the output matrix (%d rows, "
+                     "strata-poly: qwen4: the draft block's guesses from a 2-bit copy of the output matrix (%d rows%s%s, "
                      "%.0f MiB)\n",
-                     head2_rows_, q4_head2_bytes(head2_rows_) / 1048576.0);
+                     head2_rows_, output_.type == 8u ? " of Q8_0" : "", head_ids_.empty() ? "" : ", the output's tokens",
+                     q4_head2_bytes(head2_rows_) / 1048576.0);
     }
 #endif
 }
@@ -813,7 +820,7 @@ void Qwen4::load_drafter() {
 #if !defined(STRATA_GPU_METAL)
 bool Qwen4::pick_guess(Likeliest* out) {
     if (head2_) {
-        q4_head2_pick(head2_, output_.p, xn_, head2_rows_, head2_scratch_, out, st_);
+        q4_head2_pick(head2_, output_.p, output_.type, xn_, head2_rows_, head2_scratch_, d_head_ids_, out, st_);
         return true;
     }
 #if !defined(STRATA_GPU_SYCL)
@@ -828,8 +835,8 @@ bool Qwen4::pick_guess(Likeliest* out) {
 void Qwen4::prepare_lm_head() {
 #if !defined(STRATA_GPU_SYCL)
     if (!q4_lm_head_sm120_enabled() || !output_.p || output_.scale != 1.0f) return;
-    // a head of only some tokens' rows (--vocab-keep, output_token_ids) or a vocab guard needs head_lin()'s scores
-    if (!head_ids_.empty() || guard_on_) return;
+    // A head of only some tokens' rows (--vocab-keep, output_token_ids): the view is of those rows, and a pick gives
+    // its row's token (try_bitplane_picks()).  A vocab guard: the rows each state forbids, a bit a row, below.
     if (output_.n_in <= 0 || output_.n_out <= 0 || (output_.n_in & 255) != 0) return;
     const int t = (int) output_.type;
     const size_t est = q4_lm_head_sm120_estimate_bytes(t, output_.n_in, output_.n_out);
@@ -848,22 +855,46 @@ void Qwen4::prepare_lm_head() {
         return;
     }
     lm_head_sm120_ = q4_lm_head_sm120_create(t, output_.p, output_.n_in, output_.n_out);
+    if (lm_head_sm120_ && guard_on_) {
+        const int rows = output_.n_out, words = (rows + 31) / 32;
+        std::vector<uint32_t> bits((size_t) guard_.states * (size_t) words, 0u);
+        for (int s = 1; s <= guard_.states; ++s)
+            for (int32_t i = guard_.off[(size_t) s - 1]; i < guard_.off[(size_t) s]; ++i) {
+                const int32_t tok = guard_.ids[(size_t) i];
+                int64_t row = tok;
+                if (!head_ids_.empty()) {
+                    const auto at = std::lower_bound(head_ids_.begin(), head_ids_.end(), tok);
+                    if (at == head_ids_.end() || *at != tok) continue;   // not one of the output's tokens
+                    row = at - head_ids_.begin();
+                }
+                if (row >= 0 && row < rows) bits[(size_t) (s - 1) * (size_t) words + (size_t) (row >> 5)] |= 1u << (row & 31);
+            }
+        uint32_t* d_forbid = (uint32_t*) dmalloc(bits.size() * sizeof(uint32_t), "the vocab guard's rows");
+        h2d(d_forbid, bits.data(), bits.size() * sizeof(uint32_t));
+        ck(cudaStreamSynchronize(cs(st_)), "the vocab guard's rows");   // (bits leaves here)
+        q4_lm_head_sm120_set_forbid(lm_head_sm120_, d_forbid, words);
+    }
     if (lm_head_sm120_) {
         std::fprintf(stderr,
-                     "strata-poly: qwen4: STRATA_POLY_LM_HEAD_SM120=1 active (type=%d, %dx%d, %.1f MiB bit-plane)\n",
-                     t, output_.n_out, output_.n_in, q4_lm_head_sm120_bytes(lm_head_sm120_) / 1048576.0);
+                     "strata-poly: qwen4: STRATA_POLY_LM_HEAD_SM120=1 active (type=%d, %dx%d, %.1f MiB bit-plane%s%s)\n",
+                     t, output_.n_out, output_.n_in, q4_lm_head_sm120_bytes(lm_head_sm120_) / 1048576.0,
+                     head_ids_.empty() ? "" : ", the output's tokens", guard_on_ ? ", vocab guard" : "");
     }
 #endif
 }
 
-bool Qwen4::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
+bool Qwen4::try_bitplane_picks(const float* h, int rows, Likeliest* out, int row0) {
 #if !defined(STRATA_GPU_SYCL)
     if (!lm_head_sm120_ || !h || !out || rows < 1 || rows > 16 || opt_.dump || output_.scale != 1.0f)
         return false;
+    if (!head_ids_.empty() && !d_head_ids_) return false;   // the rows' tokens are not on the card yet
+    if (guard_on_ && (!d_guard_rows_ || row0 < 0 || (size_t) (row0 + rows) > guard_rows_n_)) return false;
     kernels::native_quantize_q8_1(h, xq_, output_.n_in, rows, st_);
-    return q4_lm_head_sm120_pick_likeliest(lm_head_sm120_, xq_, rows, out, st_);
+    return q4_lm_head_sm120_pick_likeliest(lm_head_sm120_, xq_, rows, out, st_,
+                                           head_ids_.empty() ? nullptr : d_head_ids_,
+                                           guard_on_ ? d_guard_rows_ + row0 : nullptr);
 #else
-    (void) h; (void) rows; (void) out;
+    (void) h; (void) rows; (void) out; (void) row0;
     return false;
 #endif
 }
@@ -4785,7 +4816,8 @@ void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likelie
 #if !defined(STRATA_GPU_METAL)
         if (head2_) {
             for (int r = 0; r < m; ++r)
-                q4_head2_pick(head2_, output_.p, xn_ + (size_t) r * e, head2_rows_, head2_scratch_, out + at + r, st_);
+                q4_head2_pick(head2_, output_.p, output_.type, xn_ + (size_t) r * e, head2_rows_, head2_scratch_,
+                              d_head_ids_, out + at + r, st_);
             continue;
         }
 #endif

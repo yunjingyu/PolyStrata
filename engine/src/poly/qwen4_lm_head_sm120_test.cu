@@ -192,6 +192,84 @@ void run_parity_case(int ggml_type, int n_in, int n_out, cudaStream_t st, std::m
         }
     }
 
+    {
+        // A matrix of only some tokens' rows with a vocab guard: the pick is the best row its token's state does not
+        // forbid, given as that row's token.  Each guarded token's best row is forbidden, so the guard moves the pick.
+        const int T = kMaxT, n_states = 3, words = (n_out + 31) / 32;
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in, T, st);
+        strata::kernels::native_mmvq(ggml_type, d_w, d_xq, d_logits, n_in, n_out, T, st);
+        ck(cudaGetLastError(), "native_mmvq guard");
+        std::vector<float> h_lg((size_t) T * (size_t) n_out);
+        ck(cudaMemcpyAsync(h_lg.data(), d_logits, h_lg.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "d2h guard lg");
+        ck(cudaStreamSynchronize(st), "sync guard lg");
+
+        std::vector<int32_t> h_states((size_t) T), h_tokens((size_t) n_out);
+        for (int r = 0; r < n_out; ++r) h_tokens[(size_t) r] = 3 * r + 7;
+        std::vector<uint32_t> h_forbid((size_t) n_states * (size_t) words, 0u);
+        const auto forbidden = [&](int state, int r) {
+            return state > 0 && ((h_forbid[(size_t) (state - 1) * (size_t) words + (size_t) (r >> 5)] >> (r & 31)) & 1u);
+        };
+        const auto best_row = [&](int t, int state) {
+            int b = -1;
+            for (int r = 0; r < n_out; ++r) {
+                if (forbidden(state, r)) continue;
+                if (b < 0 || h_lg[(size_t) t * n_out + r] > h_lg[(size_t) t * n_out + b]) b = r;   // the lowest of a tie
+            }
+            return b;
+        };
+        std::uniform_int_distribution<int> pct(0, 99);
+        for (int s = 0; s < n_states; ++s)
+            for (int r = 0; r < n_out; ++r)
+                if (pct(rng) < 30) h_forbid[(size_t) s * (size_t) words + (size_t) (r >> 5)] |= 1u << (r & 31);
+        std::vector<int> free_best((size_t) T);
+        for (int t = 0; t < T; ++t) {
+            h_states[(size_t) t] = t % (n_states + 1);   // 0: no guard
+            free_best[(size_t) t] = best_row(t, 0);
+            if (const int s = h_states[(size_t) t]; s > 0)
+                h_forbid[(size_t) (s - 1) * (size_t) words + (size_t) (free_best[(size_t) t] >> 5)] |=
+                    1u << (free_best[(size_t) t] & 31);
+        }
+
+        int32_t *d_states = nullptr, *d_tokens = nullptr;
+        uint32_t* d_forbid = nullptr;
+        ck(cudaMalloc(&d_states, h_states.size() * sizeof(int32_t)), "malloc d_states");
+        ck(cudaMalloc(&d_tokens, h_tokens.size() * sizeof(int32_t)), "malloc d_tokens");
+        ck(cudaMalloc(&d_forbid, h_forbid.size() * sizeof(uint32_t)), "malloc d_forbid");
+        ck(cudaMemcpy(d_states, h_states.data(), h_states.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d states");
+        ck(cudaMemcpy(d_tokens, h_tokens.data(), h_tokens.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d tokens");
+        ck(cudaMemcpy(d_forbid, h_forbid.data(), h_forbid.size() * sizeof(uint32_t), cudaMemcpyHostToDevice), "h2d forbid");
+
+        if (q4_lm_head_sm120_pick_likeliest(head, d_xq, T, d_bp_picks, st, d_tokens, d_states)) {
+            std::fprintf(stderr, "FAIL: guard states were taken without the rows they forbid (%s)\n", type_name(ggml_type));
+            std::exit(1);
+        }
+        q4_lm_head_sm120_set_forbid(head, d_forbid, words);
+        if (!q4_lm_head_sm120_pick_likeliest(head, d_xq, T, d_bp_picks, st, d_tokens, d_states)) {
+            std::fprintf(stderr, "FAIL: guarded bitplane launch failed for %s %dx%d\n", type_name(ggml_type), n_out, n_in);
+            std::exit(1);
+        }
+        std::vector<Likeliest> h_bp((size_t) T);
+        ck(cudaMemcpyAsync(h_bp.data(), d_bp_picks, (size_t) T * sizeof(Likeliest), cudaMemcpyDeviceToHost, st), "d2h guard bp");
+        ck(cudaStreamSynchronize(st), "sync guard");
+        int moved = 0;
+        for (int t = 0; t < T; ++t) {
+            const int want = best_row(t, h_states[(size_t) t]);
+            if (want != free_best[(size_t) t]) ++moved;
+            if (want < 0 || h_bp[(size_t) t].token != h_tokens[(size_t) want]) {
+                std::fprintf(stderr, "FAIL: guarded %s %dx%d t=%d state=%d: token %d, want row %d (token %d)\n",
+                             type_name(ggml_type), n_out, n_in, t, h_states[(size_t) t], h_bp[(size_t) t].token, want,
+                             want < 0 ? -1 : h_tokens[(size_t) want]);
+                std::exit(1);
+            }
+        }
+        if (moved != T - (T + n_states) / (n_states + 1)) {
+            std::fprintf(stderr, "FAIL: the guard moved %d of %d picks\n", moved, T);
+            std::exit(1);
+        }
+        q4_lm_head_sm120_set_forbid(head, nullptr, 0);
+        cudaFree(d_states); cudaFree(d_tokens); cudaFree(d_forbid);
+    }
+
     if (test_graph) {
         // Verify CUDA Graph capture + replay produces identical argmax as eager run (Engine::eval tail_picks_ path).
         strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in, 1, st);

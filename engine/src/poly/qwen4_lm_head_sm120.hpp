@@ -42,8 +42,17 @@ size_t q4_lm_head_sm120_bytes(const Q4BitplaneHead* h);
 /// Writes exact winning token IDs to `out_tokens[0..T-1]` (lowest index wins exact ties).
 bool q4_lm_head_sm120_argmax(Q4BitplaneHead* h, const void* x_q8_1, int T, int32_t* out_tokens, void* stream);
 
+/// A vocab guard's states for `h`: state `s` (1-based) forbids row `r` where bit `r & 31` of
+/// `d_forbid[(s - 1) * words + (r >> 5)]` is set (`words` = (n_out + 31) / 32).  A device pointer the caller keeps.
+void q4_lm_head_sm120_set_forbid(Q4BitplaneHead* h, const uint32_t* d_forbid, int words);
+
 /// Same as q4_lm_head_sm120_argmax, writing `{token, 1.0f}` directly into `out_picks[0..T-1]` (Likeliest*)
 /// for strata-poly's greedy `eval_picks()` / `window()` / `step_picks()` fast paths (CUDA Graph capturable).
-bool q4_lm_head_sm120_pick_likeliest(Q4BitplaneHead* h, const void* x_q8_1, int T, Likeliest* out_picks, void* stream);
+/// `d_row_tokens`: the token of each row, rising, where the matrix has only some tokens' rows (--vocab-keep,
+/// output_token_ids); nullptr: row r is token r.  `d_states`: each of the `T` tokens' vocab guard state (0: none),
+/// read on the card when the launch runs; the pick is the best row its state does not forbid
+/// (q4_lm_head_sm120_set_forbid()).  nullptr: no guard.
+bool q4_lm_head_sm120_pick_likeliest(Q4BitplaneHead* h, const void* x_q8_1, int T, Likeliest* out_picks, void* stream,
+                                     const int32_t* d_row_tokens = nullptr, const int32_t* d_states = nullptr);
 
 }  // namespace strata::poly

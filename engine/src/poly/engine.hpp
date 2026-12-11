@@ -705,8 +705,10 @@ protected:
     /// Opt-in exact greedy argmax fast path for eval_picks() / window() / step_picks(). Writes `{token, 1.0f}` into
     /// `out[0..rows-1]` (device memory) on `st_` without materializing full logits. Returns false to fall back to
     /// standard `lin(output_, ...) + finish_logits(...) + likeliest_rows(...)`.
-    virtual bool try_bitplane_picks(const float* h, int rows, Likeliest* out) {
-        (void) h; (void) rows; (void) out; return false;
+    /// The rows are rows [row0, row0 + rows) of the scores: where a vocab guard is on, their states are the ones
+    /// guard_rows() sent for them.
+    virtual bool try_bitplane_picks(const float* h, int rows, Likeliest* out, int row0 = 0) {
+        (void) h; (void) rows; (void) out; (void) row0; return false;
     }
     /// The floats of every recurrent layer's state together.  They are state_'s first.
     virtual size_t recurrent_floats() const = 0;

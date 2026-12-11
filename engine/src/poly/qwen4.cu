@@ -3872,8 +3872,8 @@ void q4_loop_cd_hidden(float* s_final, const float* s_ref, float omega,
 
 // ---- The MTP draft head screened by a 2-bit copy of the output matrix (q4_head2_*) ----
 //
-// A guess only has to be the head's most likely token: the window checks it.  The copy holds each Q6_K row of the
-// output matrix as 2-bit levels (l - 1.5) * s with an FP16 scale s a 32 values, 640 bytes a row of 2,048 where the
+// A guess only has to be the head's most likely token: the window checks it.  The copy holds each row of the
+// output matrix (Q6_K, or Q8_0 as Unsloth's files have it) as 2-bit levels (l - 1.5) * s with an FP16 scale s a 32 values, 640 bytes a row of 2,048 where the
 // row has 1,680: every row is scored from it, the rows near the best are scored again from the Q6_K rows, and the
 // best of those is the guess.  Its probability is the softmax's, with the other rows at their copies' scores.
 
@@ -3902,21 +3902,35 @@ __device__ __forceinline__ float h2_q6k(const uint8_t* __restrict__ b, int i) {
     return d * (float) sc[(l >> 4) + 2 * quad] * (float) (q - 32);
 }
 
+// value i (0 .. 2047) of a row of the head: Q6_K (8 blocks of 210 bytes), or Q8_0 (64 blocks of 34: an FP16 scale,
+// then 32 int8)
+__device__ __forceinline__ float h2_value(const uint8_t* __restrict__ row, int i, bool q8) {
+    if (q8) {
+        const uint8_t* b = row + (size_t) (i >> 5) * 34;
+        return __half2float(__ushort_as_half(*(const unsigned short*) b)) * (float) ((const int8_t*) (b + 2))[i & 31];
+    }
+    return h2_q6k(row + (size_t) (i >> 8) * 210, i & 255);
+}
+
+__device__ __forceinline__ size_t h2_row_bytes(bool q8) {
+    return q8 ? (size_t) (kH2In / 32) * 34 : (size_t) (kH2In / 256) * 210;
+}
+
 __device__ __forceinline__ int h2_level(float w, float s) { return min(3, max(0, (int) floorf(w / s + 2.0f))); }
 
-// a thread a 32-value group: the Q6_K group to 2-bit codes and a scale of least squared error among a few, then
+// a thread a 32-value group: the row's group to 2-bit codes and a scale of least squared error among a few, then
 // stretched so the copy's dot products keep the row's length
-__global__ void q4_head2_pack_kernel(const uint8_t* __restrict__ head, int64_t n_rows, uint8_t* __restrict__ codes,
-                                     unsigned short* __restrict__ scales) {
+__global__ void q4_head2_pack_kernel(const uint8_t* __restrict__ head, bool q8, int64_t n_rows,
+                                     uint8_t* __restrict__ codes, unsigned short* __restrict__ scales) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_rows * kH2RowScales) return;
     const int64_t row = i / kH2RowScales;
     const int g = (int) (i % kH2RowScales);
-    const uint8_t* blk = head + (size_t) row * (kH2In / 256) * 210 + (size_t) (g >> 3) * 210;
+    const uint8_t* hrow = head + (size_t) row * h2_row_bytes(q8);
     float w[32];
     float amax = 1e-9f;
     for (int l = 0; l < 32; ++l) {
-        w[l] = h2_q6k(blk, (g & 7) * 32 + l);
+        w[l] = h2_value(hrow, g * 32 + l, q8);
         amax = fmaxf(amax, fabsf(w[l]));
     }
     float best_s = amax / 1.5f, best_e = INFINITY;
@@ -4033,11 +4047,13 @@ __global__ void __launch_bounds__(256) q4_head2_score_kernel(const uint4* __rest
 }
 
 // one block of 256: the candidates within kH2Delta of the best copy score (at most kH2Cand, the best of them),
-// scored exactly from the Q6_K rows (a warp a row), the best the guess, its probability the softmax's
+// scored exactly from the head's rows (a warp a row), the best the guess, its probability the softmax's
 __global__ void __launch_bounds__(256) q4_head2_final_kernel(const float* __restrict__ part_val,
                                                              const int32_t* __restrict__ part_idx,
                                                              const float2* __restrict__ part_ms, int n_parts,
-                                                             const uint8_t* __restrict__ head, const float* __restrict__ x,
+                                                             const uint8_t* __restrict__ head, bool q8,
+                                                             const float* __restrict__ x,
+                                                             const int32_t* __restrict__ row_tokens,
                                                              Likeliest* __restrict__ out) {
     __shared__ float xs[kH2In];
     __shared__ float red[8];
@@ -4092,9 +4108,9 @@ __global__ void __launch_bounds__(256) q4_head2_final_kernel(const float* __rest
     const int nc = min(n_c, kH2Cand);
     // exact scores
     for (int c = warp; c < nc; c += 8) {
-        const uint8_t* row = head + (size_t) ci[c] * (kH2In / 256) * 210;
+        const uint8_t* row = head + (size_t) ci[c] * h2_row_bytes(q8);
         float a = 0.0f;
-        for (int i = lane; i < kH2In; i += 32) a = fmaf(h2_q6k(row + (size_t) (i >> 8) * 210, i & 255), xs[i], a);
+        for (int i = lane; i < kH2In; i += 32) a = fmaf(h2_value(row, i, q8), xs[i], a);
         a = warp_sum(a);
         if (lane == 0) ev[c] = a;
     }
@@ -4111,7 +4127,7 @@ __global__ void __launch_bounds__(256) q4_head2_final_kernel(const float* __rest
             float Z = S * __expf(M - Mx);
             for (int c = 0; c < nc; ++c) Z += __expf(ev[c] - Mx) - __expf(cv[c] - Mx);
             const float top = __expf(ev[b] - Mx);
-            out->token = ci[b];
+            out->token = row_tokens ? row_tokens[ci[b]] : ci[b];   // (rising tokens: the lower row is the lower token)
             out->prob = top / fmaxf(Z, top);
         }
     }
@@ -4126,18 +4142,21 @@ size_t q4_head2_scratch_bytes(int64_t n_rows) {
     return nb * kH2Keep * (sizeof(float) + sizeof(int32_t)) + nb * sizeof(float2) + 64;
 }
 
-void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, void* stream) {
+bool q4_head2_type_supported(uint32_t type) { return type == 14u /* Q6_K */ || type == 8u /* Q8_0 */; }
+
+void q4_head2_pack(const void* head, uint32_t type, int n_in, int64_t n_rows, void* copy, void* stream) {
     if (n_in != kH2In) throw std::logic_error("q4_head2_pack: rows of 2,048");
+    if (!q4_head2_type_supported(type)) throw std::logic_error("q4_head2_pack: a Q6_K or Q8_0 head");
     uint8_t* codes = (uint8_t*) copy;
     unsigned short* scales = (unsigned short*) (codes + (size_t) n_rows * kH2RowCodes);  // FP16 bits
     const int64_t n = n_rows * kH2RowScales;
-    q4_head2_pack_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, cs(stream)>>>((const uint8_t*) head_q6k, n_rows, codes,
-                                                                                 scales);
+    q4_head2_pack_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, cs(stream)>>>((const uint8_t*) head, type == 8u, n_rows,
+                                                                                 codes, scales);
     launched("q4_head2_pack");
 }
 
-void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, void* scratch,
-                   Likeliest* out, void* stream) {
+void q4_head2_pick(const void* copy, const void* head, uint32_t type, const float* x, int64_t n_rows, void* scratch,
+                   const int32_t* row_tokens, Likeliest* out, void* stream) {
     const int nb = (int) ((n_rows + kH2BlockRows - 1) / kH2BlockRows);
     const uint8_t* codes = (const uint8_t*) copy;
     const uint32_t* sc2 = (const uint32_t*) (codes + (size_t) n_rows * kH2RowCodes);
@@ -4146,7 +4165,8 @@ void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64
     int32_t* part_idx = (int32_t*) (part_val + (size_t) nb * kH2Keep);
     q4_head2_score_kernel<<<nb, 256, 0, cs(stream)>>>((const uint4*) codes, sc2, x, n_rows, part_val, part_idx, part_ms);
     launched("q4_head2_score");
-    q4_head2_final_kernel<<<1, 256, 0, cs(stream)>>>(part_val, part_idx, part_ms, nb, (const uint8_t*) head_q6k, x, out);
+    q4_head2_final_kernel<<<1, 256, 0, cs(stream)>>>(part_val, part_idx, part_ms, nb, (const uint8_t*) head, type == 8u,
+                                                     x, row_tokens, out);
     launched("q4_head2_final");
 }
 
